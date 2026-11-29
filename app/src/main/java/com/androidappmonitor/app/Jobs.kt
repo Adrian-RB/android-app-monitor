@@ -107,50 +107,60 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
                 val expected=OAuth.destinationBinding(auth.getString("account"),auth.getString("path"),auth.getString("root_id"))
                 fun guard(){check(s.active() && !isStopped && s.epoch()==epoch && s.binding==expected && Vault(c).connected() && Jobs.networkAllowed(c)){"Monitoring paused or disconnected"}}
                 guard()
-                db.materialize(s.includeSystem,s.includePermissions,{s.active() && !isStopped && s.epoch()==epoch})
-                if(db.next()==null) return@withLock Result.success()
+                var generationFailed=false
+                // Older healthy generations must drain even if new snapshot creation fails.
+                try{db.materialize(s.includeSystem,s.includePermissions,{s.active() && !isStopped && s.epoch()==epoch})}
+                catch(e:kotlinx.coroutines.CancellationException){throw e}catch(e:Exception){db.generationFailed();generationFailed=true}
+                if(db.next()==null) return@withLock if(generationFailed)Result.retry()else Result.success()
                 val client=DropboxHttp(OAuth.refresh(auth),::guard)
                 val root=auth.getString("path")+"/"+deviceFolder(c)
-                require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id")) {"Dropbox root identity changed"}
-                require(client.metadata(root).getString("id")==auth.getString("device_id")) {"Dropbox device folder identity changed"}
+                client.requireFolderId(auth.getString("path"),auth.getString("root_id"))
+                client.requireFolderId(root,auth.getString("device_id"))
                 client.folder(root+"/Archive");client.folder(root+"/Latest")
                 while(true){
                     guard()
                     val p=db.next() ?: break
+                    if(!ReportIntegrity.archivePath(p.archive))throw CorruptReport()
+                    val report=ReportIntegrity.validate(p.file,p.id,p.digest)
+                    if(!db.reportPolicy().allows(report.status))throw CorruptReport()
+                    client.requireFolderId(auth.getString("path"),auth.getString("root_id"))
+                    client.requireFolderId(root,auth.getString("device_id"))
                     client.folder(root+"/Archive/"+p.archive.substringBefore('/'))
-                    if(!p.file.isFile)throw MissingReport()
-                    require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id"))
-                    require(client.metadata(root).getString("id")==auth.getString("device_id"))
-                    client.upload(root+"/Archive/"+p.archive,p.file,true)
-                    val names=listOf("Current_Apps.csv","New_Apps.csv","Removed_Apps.csv","Updated_Apps.csv","All_Changes.csv","Permissions.csv","Summary.txt")
+                    val archiveHash=client.upload(root+"/Archive/"+p.archive,p.file,true)
+                    if(archiveHash!=report.archiveHash)throw CorruptReport()
+                    val names=ReportIntegrity.names
                     ZipFile(p.file).use { zip ->
-                        val status=JSONObject(zip.getInputStream(zip.getEntry("Sync_Status.json")).bufferedReader().use{it.readText()})
+                        val status=report.status
                         for(name in names) {
                             guard()
-                            val tmp=File.createTempFile("report-",".part",c.cacheDir)
-                            try {
-                                zip.getInputStream(zip.getEntry(name)).use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                                val hash=client.upload(root+"/Latest/"+name,tmp,false,db.expected(name))
-                                db.rememberRemote(name,hash)
-                            } finally { tmp.delete() }
+                            client.requireFolderId(auth.getString("path"),auth.getString("root_id"))
+                            client.requireFolderId(root,auth.getString("device_id"))
+                            val hash=client.uploadEntry(root+"/Latest/"+name,zip,name,db.expected(name),report.entryHashes.getValue(name))
+                            db.rememberRemote(name,hash)
                         }
+                        client.requireFolderId(auth.getString("path"),auth.getString("root_id"))
+                        client.requireFolderId(root,auth.getString("device_id"))
                         val stamp=db.publication(p)
-                        status.put("state","committed").put("archive_path","Archive/"+p.archive).put("publication_started_at",stamp).put("publication_marker_at",stamp)
-                        val marker=status.toString(2).toByteArray()
+                        val marker=ReportIntegrity.committed(status,p.archive,stamp)
                         val markerHash=client.upload(root+"/Latest/Sync_Status.json",marker,false,db.expected("Sync_Status.json"))
                         db.rememberRemote("Sync_Status.json",markerHash)
                         for(name in names+"Sync_Status.json"){
                             guard()
-                            require(client.metadata(root+"/Latest/"+name).optString("content_hash")==db.expected(name)) {"Published report verification failed"}
+                            client.verifyHash(root+"/Latest/"+name,requireNotNull(db.expected(name)))
                         }
                     }
+                    client.requireFolderId(auth.getString("path"),auth.getString("root_id"))
+                    client.requireFolderId(root,auth.getString("device_id"))
+                    client.verifyHash(root+"/Archive/"+p.archive,report.archiveHash)
                     guard();db.complete(p)
                 }
-                Result.success()
+                if(generationFailed)Result.retry()else Result.success()
             } catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(e:CorruptReport){db.error("Local report missing, corrupt, or incompatible with report preferences. Pause and use Rebuild invalid report in Settings.");Result.failure()}
             catch(e:MissingReport){db.error("Local report payload missing. Pause and use Rebuild missing report in Settings.");Result.failure()}
-            catch(e:ReportConflict){db.error("Dropbox report conflict. Pause and verify existing reports in Settings; restore a complete set if validation fails.");Result.failure()}
+            catch(e:ReportConflict){db.error("Dropbox report conflict: "+(e.message?:"remote report changed")+". Pause and use Verify or Restore existing reports in Settings.");Result.failure()}
             catch(e:DropboxFailure){
+                if(e.status==409 && e.category in setOf("conflict","not_found","path_error")){db.error("Dropbox path or revision conflict. Pause and inspect the destination; pending data retained.");return@withLock Result.failure()}
                 db.error(if(e.status==401 || e.status==400) "Dropbox authorization or configuration requires attention" else "Dropbox upload failed ("+e.status+")")
                 if(e.status==401 || e.status==400 || e.status==403) {db.setAuthRequired(true);Result.failure()} else Result.retry()
             } catch(_:Exception){

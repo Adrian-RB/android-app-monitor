@@ -55,6 +55,10 @@ class MainActivity:ComponentActivity() {
         var consent by remember { mutableStateOf(settings.consent) }
         var active by remember { mutableStateOf(settings.active()) }
         var connected by remember { mutableStateOf(Vault(this).connected()) }
+        var hasCredentials by remember { mutableStateOf(Vault(this).hasCredentials()) }
+        var policy by remember { mutableStateOf(db.reportPolicy()) }
+        var desiredPolicy by remember { mutableStateOf<ReportPolicy?>(null) }
+        var restorePath by remember { mutableStateOf("") }
         var authRequired by remember { mutableStateOf(false) }
         var scanning by remember { mutableStateOf(false) }
         var uploading by remember { mutableStateOf(false) }
@@ -82,6 +86,8 @@ class MainActivity:ComponentActivity() {
         suspend fun refresh() {
             view=withContext(Dispatchers.IO){db.view()}
             connected=withContext(Dispatchers.IO){Vault(this@MainActivity).connected()}
+            hasCredentials=withContext(Dispatchers.IO){Vault(this@MainActivity).hasCredentials()}
+            policy=withContext(Dispatchers.IO){db.reportPolicy()}
             authRequired=withContext(Dispatchers.IO){db.authRequired()}
             scanning=Jobs.scanning
             uploading=Jobs.uploading
@@ -109,16 +115,18 @@ class MainActivity:ComponentActivity() {
                     "Clear local history?"->"This removes local change history only. Uploaded archives are not erased. Pending uploads must be resolved first."
                     "Export inventory?"->"This file contains installed application names. Save it only to a trusted location."
                     "Export full reports?"->"This archive contains installed applications, change history and permission information. Save it only to a trusted location."
-                    "Verify existing reports?"->"Only a complete, checksum-verified previously committed report set will be adopted. This permits later replacement of the verified Latest files, never the old archives. If validation fails, restore the complete report set in Dropbox first."
-                    "Rebuild missing report?"->"A missing local archive will be superseded by a new snapshot of the retained inventory and history. The old exact snapshot cannot be recreated. Existing remote archives will not be removed."
+                    "Verify existing reports?"->"Only a complete, checksum-verified previously committed report set will be adopted. If verification fails, use Restore Latest from archive. Existing archives will not be changed."
+                    "Rebuild invalid report?"->"A missing, corrupt or policy-incompatible local archive will be superseded by a new snapshot of retained inventory and history. The exact old snapshot may not be recoverable. Existing remote archives will not be removed."
+                    "Restore Latest from archive?"->"Restore the selected recognized archive to Latest, not to history. Only missing files, previously recognized files or identical files may be written. Unknown files must be moved manually. No remote archive is deleted. A failed restore may leave Latest incomplete; retry after fixing the conflict."
+                    "Change report inclusion?"->"Monitoring will pause and wait for in-flight requests. Previously frozen queued snapshots will be superseded by a revised report with the new preferences; local observations remain. Previously uploaded archives are not changed or erased. Monitoring resumes if it was enabled."
                     else->"Monitoring will stop. You may enable it again at any time."
                 })
             },confirmButton={TextButton(onClick={
                 val action=confirm;confirm=""
                 when(action){
                     "Disconnect Dropbox?"->{pause();busy=true;scope.launch{
-                        val result=withContext(Dispatchers.IO){runCatching{OAuth.disconnect(this@MainActivity)}}
-                        busy=false;refresh();message=if(result.getOrDefault(false)) "Dropbox disconnected" else "Local credentials cleared if possible; revoke access in Dropbox settings if needed"
+                        val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{OAuth.disconnect(this@MainActivity)}}}
+                        busy=false;refresh();message=when{hasCredentials->"Local credential removal failed; retry Disconnect.";result.getOrDefault(false)->"Dropbox disconnected";else->"Local credentials removed. Revoke any remaining authorization in Dropbox account settings."}
                     }}
                     "Clear local history?"->{pause();scope.launch{
                         message=withContext(Dispatchers.IO){runCatching{db.clearHistory();"Local history cleared; resume to generate a new report"}.getOrDefault("Cannot clear history with pending uploads")}
@@ -143,12 +151,21 @@ class MainActivity:ComponentActivity() {
                     }
                     "Verify existing reports?"->{busy=true;scope.launch{
                         val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{OAuth.adoptLatest(this@MainActivity)}}}
-                        busy=false;refresh();message=if(result.isSuccess)"Verified Latest adopted. Resume monitoring when ready." else "Verification failed. Restore a complete committed report set, check Dropbox access, and retry. No remote files were changed."
+                        busy=false;refresh();message=if(result.isSuccess)"Verified Latest adopted. Resume monitoring when ready." else "Verification failed. Use Restore Latest from archive or check Dropbox access. No remote files were changed."
                     }}
-                    "Rebuild missing report?"->{busy=true;scope.launch{
+                    "Rebuild invalid report?"->{busy=true;scope.launch{
                         val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{check(!settings.active());db.rebuildMissingHead()}}}
-                        busy=false;refresh();message=if(result.getOrDefault(false))"Missing snapshot superseded; history preserved. Resume monitoring." else "No missing head snapshot found or recovery failed."
+                        busy=false;refresh();message=if(result.getOrDefault(false))"Invalid snapshot superseded; history preserved. Resume monitoring." else "No invalid head snapshot found or recovery failed."
                     }}
+                    "Restore Latest from archive?"->{val archive=restorePath.trim().removePrefix("Archive/");busy=true;scope.launch{
+                        val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{OAuth.restoreLatest(this@MainActivity,archive)}}}
+                        busy=false;refresh();message=if(result.isSuccess)"Latest restored and verified. Resume when ready." else "Restore incomplete or refused. Check the archive path, current report preferences and Dropbox access; move unrecognized conflicting Latest files manually, then retry. Archives were not deleted."
+                    }}
+                    "Change report inclusion?"->{val next=desiredPolicy;desiredPolicy=null;if(next!=null){val wasActive=settings.active();pause();busy=true;scope.launch{
+                        val result=withContext(Dispatchers.IO){Jobs.scans.withLock{Jobs.uploads.withLock{runCatching{check(!settings.active());db.changePolicy(next)}}}}
+                        busy=false;refresh()
+                        if(result.isSuccess){if(wasActive)resume();message="Report preferences saved. Revised report pending; old local history retained."}else message="Could not change report preferences. Monitoring remains paused."
+                    }}}
                     else->pause()
                 }
             }){Text("Confirm")}},dismissButton={TextButton(onClick={confirm=""}){Text("Cancel")}})
@@ -289,24 +306,24 @@ class MainActivity:ComponentActivity() {
                             }){Text(if(busy)"Connecting…" else "Verify and connect")}
                         } else {
                             Text("Connected to: "+runCatching{Vault(this@MainActivity).read("auth")?.optString("path")}.getOrNull().orEmpty())
-                            OutlinedButton(enabled=!busy,onClick={confirm="Disconnect Dropbox?"}){Text("Disconnect Dropbox")}
                         }
+                        if(hasCredentials)OutlinedButton(enabled=!busy,onClick={confirm="Disconnect Dropbox?"}){Text("Disconnect Dropbox")}
                         Text("Monitoring",style=MaterialTheme.typography.titleLarge)
                         Text("Hourly scan. Immediate upload on detection. Nightly upload at midnight local time, subject to Android scheduling.")
                         Button(enabled=connected&&consent&&!busy&&!authRequired,onClick={if(active)confirm="Pause monitoring?" else resume()}){Text(if(active)"Pause monitoring" else "Enable monitoring")}
                         var wifi by remember{mutableStateOf(settings.wifi)}
                         var startup by remember{mutableStateOf(settings.launchScan)}
-                        var system by remember{mutableStateOf(settings.includeSystem)}
-                        var permissions by remember{mutableStateOf(settings.includePermissions)}
                         Toggle("Wi-Fi / unmetered uploads only",wifi){wifi=it;settings.wifi=it;Jobs.networkChanged(this@MainActivity)}
                         Toggle("Scan on launch",startup){startup=it;settings.launchScan=it}
-                        Text("Report inclusion changes affect future snapshots. Existing queued reports retain their original contents.")
-                        Toggle("Include system apps in reports",system){system=it;settings.includeSystem=it}
-                        Toggle("Include permissions in reports",permissions){permissions=it;settings.includePermissions=it}
+                        Text("Changing report inclusion requires confirmation and supersedes old queued snapshots. Previously uploaded archives stay in Dropbox.")
+                        Toggle("Include system apps in reports",policy.system,!busy){desiredPolicy=policy.copy(system=it);confirm="Change report inclusion?"}
+                        Toggle("Include permissions in reports",policy.permissions,!busy){desiredPolicy=policy.copy(permissions=it);confirm="Change report inclusion?"}
                         Text("Maintenance",style=MaterialTheme.typography.titleLarge)
                         Text("For recovery, pause monitoring first. Existing archives are never deleted by recovery.")
                         OutlinedButton(onClick={confirm="Verify existing reports?"},enabled=connected&&!active&&!busy&&!authRequired){Text("Verify existing Dropbox reports")}
-                        OutlinedButton(onClick={confirm="Rebuild missing report?"},enabled=!active&&!busy&&view.pending>0){Text("Rebuild missing report")}
+                        OutlinedTextField(restorePath,{restorePath=it},enabled=!busy&&!active,label={Text("Archive date/ZIP filename")},modifier=Modifier.fillMaxWidth(),singleLine=true)
+                        OutlinedButton(onClick={confirm="Restore Latest from archive?"},enabled=connected&&!active&&!busy&&!authRequired&&ReportIntegrity.archivePath(restorePath.trim().removePrefix("Archive/"))){Text("Restore Latest from archive")}
+                        OutlinedButton(onClick={confirm="Rebuild invalid report?"},enabled=!active&&!busy&&view.pending>0){Text("Rebuild invalid report")}
                         OutlinedButton(onClick={confirm="Export inventory?"},enabled=view.baseline){Text("Export current inventory")}
                         OutlinedButton(onClick={confirm="Export full reports?"},enabled=view.baseline&&!busy){Text("Export full reports ZIP")}
                         OutlinedButton(onClick={
@@ -323,7 +340,7 @@ class MainActivity:ComponentActivity() {
     @Composable private fun Metric(label:String,value:Int,modifier:Modifier){
         Card(modifier){Column(Modifier.padding(12.dp)){Text(value.toString(),style=MaterialTheme.typography.headlineMedium);Text(label)}}
     }
-    @Composable private fun Toggle(label:String,value:Boolean,onChange:(Boolean)->Unit){
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(label,Modifier.weight(1f));Switch(checked=value,onCheckedChange=onChange)}
+    @Composable private fun Toggle(label:String,value:Boolean,enabled:Boolean=true,onChange:(Boolean)->Unit){
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(label,Modifier.weight(1f));Switch(checked=value,onCheckedChange=onChange,enabled=enabled)}
     }
 }

@@ -18,7 +18,7 @@ import java.util.zip.ZipOutputStream
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipEntry
 
-data class Pending(val seq: Long, val id: String, val archive: String, val file: File, val publication: String)
+data class Pending(val seq: Long, val id: String, val archive: String, val file: File, val publication: String, val digest:String)
 data class ViewState(val apps: List<JSONObject>, val events: List<JSONObject>, val pending: Int,
     val scan: String, val upload: String, val error: String, val baseline: Boolean)
 object Csv {
@@ -74,8 +74,9 @@ object Reports {
     }
 }
 
-class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationContext,"monitor.db",null,3) {
-    private val spool = File(c.noBackupFilesDir,"report-spool").apply { mkdirs() }
+class Store internal constructor(c: Context, dbName:String="monitor.db", private val beforeGenerate:()->Unit={}): SQLiteOpenHelper(c.applicationContext,dbName,null,4) {
+    private val spool = File(c.noBackupFilesDir,if(dbName=="monitor.db")"report-spool" else "report-spool-"+dbName).apply { mkdirs() }
+    private val legacyPrefs=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
     private fun payload(id:String)=File(spool,id+".zip")
     companion object {
         @Volatile private var instance: Store? = null
@@ -92,10 +93,11 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         db.execSQL("CREATE TABLE nights(day TEXT PRIMARY KEY)")
         db.execSQL("CREATE TABLE remote_files(name TEXT PRIMARY KEY, hash TEXT NOT NULL)")
         db.execSQL("CREATE TABLE known_apps(pkg TEXT PRIMARY KEY,data TEXT NOT NULL)")
+        createV4(db)
         put(db,"epoch",UUID.randomUUID().toString())
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..2 && newVersion==3) {"Missing database migration"}
+        require(oldVersion in 1..3 && newVersion==4) {"Missing database migration"}
         if(oldVersion==1){
         db.execSQL("ALTER TABLE queue RENAME TO queue_v1")
         db.execSQL("CREATE TABLE queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,path TEXT NOT NULL,publication TEXT NOT NULL)")
@@ -112,8 +114,19 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         val day=meta(db,"night")
         if(day.isNotBlank()) db.insertOrThrow("nights",null,ContentValues().apply { put("day",day) })
         }
-        db.execSQL("CREATE TABLE known_apps(pkg TEXT PRIMARY KEY,data TEXT NOT NULL)")
-        db.execSQL("INSERT INTO known_apps SELECT pkg,data FROM apps")
+        if(oldVersion<3){
+            db.execSQL("CREATE TABLE known_apps(pkg TEXT PRIMARY KEY,data TEXT NOT NULL)")
+            db.execSQL("INSERT INTO known_apps SELECT pkg,data FROM apps")
+        }
+        createV4(db)
+        val latest=db.rawQuery("SELECT MAX(day) FROM nights",null).use{it.moveToFirst();it.getString(0).orEmpty()}
+        put(db,"night_highwater",latest)
+    }
+    private fun createV4(db:SQLiteDatabase){
+        db.execSQL("CREATE TABLE nightly_gaps(first_day TEXT NOT NULL,last_day TEXT NOT NULL,recorded_at TEXT NOT NULL,PRIMARY KEY(first_day,last_day))")
+        db.execSQL("ALTER TABLE queue ADD COLUMN digest TEXT NOT NULL DEFAULT ''")
+        put(db,"report_system",legacyPrefs.getBoolean("system",true).toString())
+        put(db,"report_permissions",legacyPrefs.getBoolean("permissions",true).toString())
     }
     private fun writePayload(id:String,bytes:ByteArray) {
         val tmp=File(spool,id+".tmp")
@@ -121,6 +134,7 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         check(tmp.renameTo(payload(id))) {"Could not finalize report"}
     }
     private fun writeGeneration(db:SQLiteDatabase,id:String,at:String,includeSystem:Boolean,includePermissions:Boolean) {
+        beforeGenerate()
         val tmp=File(spool,id+".tmp")
         val checksums=JSONObject()
         val summaryRecent=java.util.ArrayDeque<String>()
@@ -186,6 +200,8 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
                         .put("previous_successful_upload",meta(db,"upload")).put("last_error_at_scan",meta(db,"error"))
                         .put("monitoring","enabled_at_scan").put("pending_generations_at_scan",count(db)+1)
                         .put("schedule","hourly; nightly phone-local midnight").put("state","snapshot").put("sha256",checksums)
+                        .put("include_system",includeSystem).put("include_permissions",includePermissions)
+                        .put("nightly_gaps",nightlyGaps(db)).put("night_requested",meta(db,"night_requested"))
                         .toString(2).toByteArray(Charsets.UTF_8))
                 }
                 zip.finish();zip.flush();raw.fd.sync()
@@ -208,6 +224,25 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         return at
     }
     @Synchronized fun fullView():ViewState = readView(false)
+    private fun nightlyGaps(db:SQLiteDatabase):JSONArray=JSONArray().apply{
+        db.rawQuery("SELECT first_day,last_day,recorded_at FROM nightly_gaps ORDER BY first_day",null).use{cur->while(cur.moveToNext())put(JSONObject().put("first_day",cur.getString(0)).put("last_day",cur.getString(1)).put("recorded_at",cur.getString(2)))}
+    }
+    @Synchronized fun reportPolicy():ReportPolicy {val db=readableDatabase;return ReportPolicy(meta(db,"report_system")!="false",meta(db,"report_permissions")!="false")}
+    @Synchronized fun changePolicy(policy:ReportPolicy){
+        val db=writableDatabase;db.beginTransaction()
+        try{
+            if(reportPolicy()==policy)return
+            // Explicitly confirmed supersession; no remote archive or local observations are removed.
+            val n=count(db)
+            db.delete("queue",null,null)
+            put(db,"report_system",policy.system.toString());put(db,"report_permissions",policy.permissions.toString())
+            if(meta(db,"baseline")=="yes")put(db,"generation_requested","yes")
+            else put(db,"force_token",UUID.randomUUID().toString())
+            db.insertOrThrow("scan_runs",null,ContentValues().apply{put("observed",nowIso());put("result","Owner changed report inclusion; superseded "+n+" queued snapshots; history retained")})
+            db.setTransactionSuccessful()
+        }finally{db.endTransaction()}
+        cleanOrphans(db)
+    }
     @Synchronized fun pendingCount():Int {val db=readableDatabase;return count(db)+if(meta(db,"generation_requested")=="yes")1 else 0}
     @Synchronized fun requestForce(){put(writableDatabase,"force_token",UUID.randomUUID().toString())}
     @Synchronized fun forceToken():String=meta(readableDatabase,"force_token")
@@ -229,7 +264,7 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
     @Synchronized fun view(): ViewState = readView(true)
     private fun readView(limited:Boolean):ViewState {
         val db=readableDatabase
-        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,if(limited)"SELECT data FROM (SELECT seq,data FROM events ORDER BY seq DESC LIMIT 500) ORDER BY seq" else "SELECT data FROM events ORDER BY seq"),count(db)+if(meta(db,"generation_requested")=="yes")1 else 0,meta(db,"scan"),meta(db,"upload"),listOf(meta(db,"scan_error"),meta(db,"error")).filter{it.isNotBlank()}.joinToString(" • "),meta(db,"baseline")=="yes")
+        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,if(limited)"SELECT data FROM (SELECT seq,data FROM events ORDER BY seq DESC LIMIT 500) ORDER BY seq" else "SELECT data FROM events ORDER BY seq"),count(db)+if(meta(db,"generation_requested")=="yes")1 else 0,meta(db,"scan"),meta(db,"upload"),listOf(meta(db,"scan_error"),meta(db,"generation_error"),meta(db,"error")).filter{it.isNotBlank()}.joinToString(" • "),meta(db,"baseline")=="yes")
     }
     @Synchronized fun scan(fresh: Map<String,JSONObject>, force: Boolean, nightly: String, includeSystem: Boolean, includePermissions: Boolean, forceToken:String, allowed: ()->Boolean): Boolean {
         val db=writableDatabase
@@ -243,6 +278,14 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
             val known=rows(db,"SELECT data FROM known_apps").associateBy{it.getString("package")}
             val changes=Diff.changes(old.mapValues{(pkg,value)->known[pkg]?:value},fresh,hadBaseline,removed)
             val nightDue=db.rawQuery("SELECT 1 FROM nights WHERE day=?",arrayOf(nightly)).use { !it.moveToFirst() }
+            val high=meta(db,"night_highwater")
+            val previousPending=meta(db,"night_requested")
+            if(high.isEmpty() || nightly>high){
+                for(gap in NightlyGaps.between(high,nightly,previousPending==high && high.isNotEmpty())){
+                    db.execSQL("INSERT OR IGNORE INTO nightly_gaps(first_day,last_day,recorded_at) VALUES(?,?,?)",arrayOf(gap.first,gap.last,at))
+                }
+                put(db,"night_highwater",nightly)
+            }
             for ((pkg,a) in fresh) {
                 val prior=old[pkg]
                 a.put("first_observed",if(prior!=null && prior.optLong("first_install_ms")==a.optLong("first_install_ms")) prior.optString("first_observed",at) else at)
@@ -266,18 +309,19 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
             db.insertOrThrow("scan_runs",null,ContentValues().apply { put("observed",at);put("result","success") })
             val dirty = !hadBaseline || changes.isNotEmpty() || nightDue || force || forceToken.isNotEmpty()
             if(dirty) put(db,"generation_requested","yes")
-            if(nightDue) put(db,"night_requested",nightly)
+            if(nightDue && (previousPending.isBlank() || nightly>=previousPending)) put(db,"night_requested",nightly)
             if(forceToken.isNotEmpty() && meta(db,"force_token")==forceToken)put(db,"force_token","")
             if (!allowed()) return false
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         // Observation is now durable even when the report spool cannot be written.
-        materialize(includeSystem,includePermissions,allowed)
-        return count(db)>0
+        try{materialize(includeSystem,includePermissions,allowed)}catch(e:Exception){generationFailed(); /* observations already committed */}
+        return pendingCount()>0
     }
     @Synchronized fun materialize(includeSystem:Boolean,includePermissions:Boolean,allowed:()->Boolean){
         val db=writableDatabase
         if(!allowed() || meta(db,"generation_requested")!="yes")return
+        check(reportPolicy()==ReportPolicy(includeSystem,includePermissions)){"Report policy changed"}
         cleanOrphans(db)
         db.beginTransaction()
         try{
@@ -286,28 +330,30 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
             val stamp=DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss-SSS").withZone(ZoneOffset.UTC).format(Instant.now())
             val path=stamp.take(10)+"/"+stamp+"_"+id.take(8)+".zip"
             writeGeneration(db,id,at,includeSystem,includePermissions)
+            val digest=ReportIntegrity.validate(payload(id),id).archiveHash
             if(!allowed())return
-            db.insertOrThrow("queue",null,ContentValues().apply{put("id",id);put("path",path);put("publication","")})
+            db.insertOrThrow("queue",null,ContentValues().apply{put("id",id);put("path",path);put("publication","");put("digest",digest)})
             val night=meta(db,"night_requested")
             if(night.isNotBlank())db.insertWithOnConflict("nights",null,ContentValues().apply{put("day",night)},SQLiteDatabase.CONFLICT_IGNORE)
-            put(db,"night_requested","");put(db,"generation_requested","")
+            put(db,"night_requested","");put(db,"generation_requested","");put(db,"generation_error","")
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
     }
+    @Synchronized fun generationFailed(){put(writableDatabase,"generation_error","New report preparation failed; observations retained; existing reports can still upload")}
     @Synchronized fun rebuildMissingHead():Boolean{
         val p=next()?:return false
-        if(p.file.isFile)return false
+        if(runCatching{ReportIntegrity.archivePath(p.archive) && reportPolicy().allows(ReportIntegrity.validate(p.file,p.id,p.digest).status)}.getOrDefault(false))return false
         val db=writableDatabase
         db.beginTransaction()
         try{
             put(db,"generation_requested","yes")
-            db.insertOrThrow("scan_runs",null,ContentValues().apply{put("observed",nowIso());put("result","Missing payload superseded; history retained")})
+            db.insertOrThrow("scan_runs",null,ContentValues().apply{put("observed",nowIso());put("result","Missing or corrupt payload superseded; history retained")})
             check(db.delete("queue","id=?",arrayOf(p.id))==1)
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}
         return true
     }
-    @Synchronized fun next(): Pending? = readableDatabase.rawQuery("SELECT seq,id,path,publication FROM queue ORDER BY seq LIMIT 1",null).use { if(it.moveToFirst()) Pending(it.getLong(0),it.getString(1),it.getString(2),payload(it.getString(1)),it.getString(3)) else null }
+    @Synchronized fun next(): Pending? = readableDatabase.rawQuery("SELECT seq,id,path,publication,digest FROM queue ORDER BY seq LIMIT 1",null).use { if(it.moveToFirst()) Pending(it.getLong(0),it.getString(1),it.getString(2),payload(it.getString(1)),it.getString(3),it.getString(4)) else null }
     @Synchronized fun complete(p: Pending) {
         val db=writableDatabase
         db.beginTransaction()

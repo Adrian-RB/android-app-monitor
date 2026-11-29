@@ -20,7 +20,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class SettingsStore(c: Context) {
+class SettingsStore(private val c: Context) {
     private val p=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
     var consent: Boolean
         get()=p.getBoolean("consent",false)
@@ -34,12 +34,8 @@ class SettingsStore(c: Context) {
     var launchScan: Boolean
         get()=p.getBoolean("launch_scan",true)
         set(v){check(p.edit().putBoolean("launch_scan",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
-    var includeSystem: Boolean
-        get()=p.getBoolean("system",true)
-        set(v){check(p.edit().putBoolean("system",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
-    var includePermissions: Boolean
-        get()=p.getBoolean("permissions",true)
-        set(v){check(p.edit().putBoolean("permissions",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
+    val includeSystem:Boolean get()=Store.get(c).reportPolicy().system
+    val includePermissions:Boolean get()=Store.get(c).reportPolicy().permissions
     var binding: String
         get()=p.getString("binding","") ?: ""
         set(v){check(p.edit().putString("binding",v).commit())}
@@ -73,6 +69,7 @@ class Vault(c: Context) {
         return JSONObject(String(cipher.doFinal(un64(parts[1])),Charsets.UTF_8))
     }
     fun clear(name:String){check(prefs.edit().remove(name).commit())}
+    fun hasCredentials()=prefs.contains("auth") || prefs.contains("pending")
     fun connected()=runCatching { read("auth") != null }.getOrDefault(false)
 }
 class DropboxFailure(val status:Int,val category:String):Exception("Dropbox "+status+" "+category)
@@ -155,7 +152,7 @@ object OAuth {
         val client=DropboxHttp(refresh(auth)){check(settings.consent && !settings.active() && settings.epoch()==epoch && Jobs.networkAllowed(c))}
         val root=auth.getString("path")+"/"+deviceFolder(c)
         require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id"))
-        require(client.metadata(root).getString("id")==auth.getString("device_id"))
+        client.requireFolderId(root,auth.getString("device_id"))
         val store=Store.get(c)
         store.pinDevice(auth.getString("device_id"))
         val hashes=client.validateLatest(root)
@@ -163,9 +160,63 @@ object OAuth {
         check(settings.epoch()==epoch && !settings.active())
         store.adopt(hashes)
     }
+    fun restoreLatest(c:Context,archive:String){
+        require(ReportIntegrity.archivePath(archive)){"Use an Archive date/filename path"}
+        val s=SettingsStore(c)
+        check(s.consent && !s.active()){"Pause monitoring before restore"}
+        val auth=Vault(c).read("auth")?:error("Connect Dropbox first")
+        val epoch=s.epoch()
+        val store=Store.get(c)
+        val client=DropboxHttp(refresh(auth)){check(s.consent && !s.active() && s.epoch()==epoch && Jobs.networkAllowed(c))}
+        val root=auth.getString("path")+"/"+deviceFolder(c)
+        fun checkRoot(){client.requireFolderId(auth.getString("path"),auth.getString("root_id"));client.requireFolderId(root,auth.getString("device_id"))}
+        checkRoot()
+        store.pinDevice(auth.getString("device_id"))
+        val temp=File.createTempFile("restore-",".zip",c.cacheDir)
+        try{
+            val meta=client.downloadArchive(root+"/Archive/"+archive,temp)
+            val report=ReportIntegrity.validate(temp)
+            require(report.archiveHash==meta.getString("content_hash")){"Archive download changed"}
+            require(store.reportPolicy().allows(report.status)){"Archive includes data outside current report preferences"}
+            val suffix=archive.substringAfterLast('_').removeSuffix(".zip")
+            if(suffix.matches(Regex("[0-9a-f]{8}")))require(report.status.getString("generation_id").startsWith(suffix)){"Archive identity mismatch"}
+            client.folder(root+"/Latest")
+            // Preflight every target before writing anything. Missing targets may be recreated only in this explicit restore.
+            val planned=linkedMapOf<String,String?>()
+            val targetHashes=linkedMapOf<String,String>()
+            java.util.zip.ZipFile(temp).use{zip->
+                for(name in ReportIntegrity.names){
+                    val target=report.entryHashes.getValue(name)
+                    targetHashes[name]=target
+                    planned[name]=client.restoreExpected(root+"/Latest/"+name,store.expected(name),target)
+                }
+                val marker=ReportIntegrity.committed(report.status,archive,null,true)
+                val markerHash=DropboxHash.calculate(marker)
+                var recognizedMarker:String?=null
+                client.readMarker(root+"/Latest/Sync_Status.json")?.let{(existing,hash)->
+                    if(ReportIntegrity.markerMatches(report.status,existing,archive))recognizedMarker=hash
+                }
+                planned["Sync_Status.json"]=client.restoreExpected(root+"/Latest/Sync_Status.json",store.expected("Sync_Status.json")?:recognizedMarker,markerHash)
+                for(name in ReportIntegrity.names){
+                    checkRoot()
+                    val hash=client.uploadEntry(root+"/Latest/"+name,zip,name,planned[name],targetHashes.getValue(name))
+                    require(hash==targetHashes.getValue(name))
+                    store.rememberRemote(name,hash)
+                }
+                checkRoot()
+                val mh=client.upload(root+"/Latest/Sync_Status.json",marker,false,planned["Sync_Status.json"])
+                store.rememberRemote("Sync_Status.json",mh)
+                targetHashes["Sync_Status.json"]=mh
+            }
+            checkRoot()
+            client.verifyHash(root+"/Archive/"+archive,report.archiveHash)
+            for((name,hash) in targetHashes)client.verifyHash(root+"/Latest/"+name,hash)
+            store.adopt(targetHashes)
+        }finally{temp.delete()}
+    }
     fun disconnect(c:Context):Boolean {
         val vault=Vault(c);val old=runCatching { vault.read("auth") }.getOrNull()
-        var revoked=old==null
+        var revoked=old==null && !vault.hasCredentials()
         try {
             if(old!=null){
                 val access=refresh(old)
@@ -195,8 +246,10 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
                 val raw=stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
                 if(status !in 200..299) {
                     // Only coarse categories are stored, never error payloads or paths/tokens.
-                    val tag=runCatching { JSONObject(raw).optJSONObject("error")?.optString(".tag") }.getOrNull()
-                    throw DropboxFailure(status, when(tag) {"path"->"path";"path_lookup"->"path_lookup";"invalid_access_token"->"authorization";else->"request"})
+                    val error=runCatching{JSONObject(raw).optJSONObject("error")}.getOrNull()
+                    val tag=error?.optString(".tag")
+                    val nested=if(tag=="path" || tag=="path_lookup")error?.optJSONObject(tag)?.optString(".tag") else null
+                    throw DropboxFailure(status,when{nested=="not_found"->"not_found";nested=="conflict"||tag=="conflict"->"conflict";tag in setOf("path","path_lookup","path_write")->"path_error";tag=="invalid_access_token"->"authorization";else->"request"})
                 }
                 return if(raw.isBlank()) JSONObject() else JSONObject(raw)
             } finally { conn.disconnect() }
@@ -211,12 +264,36 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
         return request("https://api.dropboxapi.com/2/"+method,arg.toString().toByteArray(),mapOf("Authorization" to "Bearer "+access,"Content-Type" to "application/json"))
     }
     fun metadata(path:String)=rpc("files/get_metadata",JSONObject().put("path",path))
-    private fun existing(path:String):JSONObject? = try { metadata(path) } catch(e:DropboxFailure) { if(e.status==409 && e.category=="path") null else throw e }
+    private fun existing(path:String):JSONObject? = try { metadata(path) } catch(e:DropboxFailure) { if(e.status==409 && e.category=="not_found") null else throw e }
+    fun requireFolderId(path:String,id:String){
+        val item=existing(path)
+        if(item==null || item.optString(".tag")!="folder" || item.optString("id")!=id)throw ReportConflict("Destination folder identity changed or missing")
+    }
+    fun verifyHash(path:String,hash:String){
+        val item=existing(path)
+        if(item==null || item.optString(".tag")!="file" || item.optString("content_hash")!=hash)throw ReportConflict("Remote report missing or changed during verification")
+    }
+    fun restoreExpected(path:String,known:String?,target:String):String?{
+        val item=existing(path)?:return null
+        if(item.optString(".tag")!="file")throw ReportConflict("Unrelated item at report path")
+        val hash=item.getString("content_hash")
+        if(!RemoteWritePolicy.restoreAllowed(hash,known,target))throw ReportConflict("Unrecognized report; move it out of Latest manually before restoring")
+        return hash
+    }
+    fun downloadArchive(path:String,file:File):JSONObject=download(path){input->file.outputStream().use{input.copyTo(it)}}
+    fun readMarker(path:String):Pair<JSONObject,String>?{
+        if(existing(path)==null)return null
+        var raw=byteArrayOf()
+        val meta=download(path){raw=ReportIntegrity.readSmall(it)}
+        val hash=DropboxHash.calculate(raw)
+        require(meta.getString("content_hash")==hash)
+        return runCatching{JSONObject(String(raw,Charsets.UTF_8))}.getOrNull()?.let{it to hash}
+    }
     fun folder(path:String) {
         val prior=existing(path)
-        if(prior!=null) { require(prior.optString(".tag")=="folder") {"Folder path conflict"};return }
+        if(prior!=null) { if(prior.optString(".tag")!="folder")throw ReportConflict("Folder path conflict");return }
         try { rpc("files/create_folder_v2",JSONObject().put("path",path).put("autorename",false)) }
-        catch(e:DropboxFailure) { if(e.status!=409 || existing(path)?.optString(".tag")!="folder") throw e }
+        catch(e:DropboxFailure) { if(e.status!=409)throw e;if(existing(path)?.optString(".tag")!="folder")throw ReportConflict("Folder creation conflict") }
     }
     // Read only the fixed report filenames in the authorized device folder.
     private fun download(path:String,consume:(InputStream)->Unit):JSONObject {
@@ -236,20 +313,15 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
         }finally{conn.disconnect()}
     }
     fun validateLatest(root:String):Map<String,String>{
-        val names=listOf("Current_Apps.csv","New_Apps.csv","Removed_Apps.csv","Updated_Apps.csv","All_Changes.csv","Permissions.csv","Summary.txt")
+        val names=ReportIntegrity.names
         val markerPath=root+"/Latest/Sync_Status.json"
         var marker=byteArrayOf()
-        val markerMeta=download(markerPath){input->
-            val out=java.io.ByteArrayOutputStream()
-            val buffer=ByteArray(4096)
-            while(true){val n=input.read(buffer);if(n<0)break;check(out.size()+n<=65536){"Invalid status marker"};out.write(buffer,0,n)}
-            marker=out.toByteArray()
-        }
+        val markerMeta=download(markerPath){input->marker=ReportIntegrity.readSmall(input)}
         val status=JSONObject(String(marker,Charsets.UTF_8))
         require(status.optInt("schema")==1 && status.optString("state")=="committed")
         require(runCatching{java.util.UUID.fromString(status.getString("generation_id"))}.isSuccess)
         val archive=status.getString("archive_path")
-        require(archive.matches(Regex("Archive/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9A-Za-z_.-]+\\.zip")))
+        require(archive.startsWith("Archive/") && ReportIntegrity.archivePath(archive.removePrefix("Archive/")))
         require(metadata(root+"/"+archive).optString(".tag")=="file")
         val checks=status.getJSONObject("sha256")
         require(checks.keys().asSequence().toSet()==names.toSet())
@@ -271,24 +343,31 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
     }
     fun upload(path:String,data:ByteArray,immutable:Boolean,expected:String?=null):String = uploadStream(path,data.size.toLong(),{ByteArrayInputStream(data)},DropboxHash.calculate(data),immutable,expected)
     fun upload(path:String,file:File,immutable:Boolean,expected:String?=null):String = uploadStream(path,file.length(),{file.inputStream()},DropboxHash.calculate(file),immutable,expected)
+    fun uploadEntry(path:String,zip:java.util.zip.ZipFile,name:String,expected:String?,validatedHash:String):String {
+        val entry=zip.getEntry(name)?:throw CorruptReport()
+        val open={zip.getInputStream(entry)}
+        val hash=open().use{DropboxHash.calculate(it)}
+        if(hash!=validatedHash)throw CorruptReport()
+        return uploadStream(path,entry.size,open,validatedHash,false,expected)
+    }
     private fun uploadStream(path:String,size:Long,open:()->InputStream,hash:String,immutable:Boolean,expected:String?):String {
         guard()
         val previous=existing(path)
         if(previous!=null) {
             if(previous.optString(".tag")!="file")throw ReportConflict("File path conflict")
             if(previous.optString("content_hash")==hash) return hash
-            if(immutable || expected==null || previous.optString("content_hash")!=expected)throw ReportConflict("Remote report conflict; existing content differs")
+            if(!RemoteWritePolicy.mayWrite(previous.optString("content_hash"),expected,hash,immutable))throw ReportConflict("Remote report conflict; existing content differs")
         }
-        if(previous==null && expected!=null)throw ReportConflict("Previously published report is missing")
+        if(previous==null && !RemoteWritePolicy.mayWrite(null,expected,hash,immutable))throw ReportConflict("Previously published report is missing")
         val mode:Any=if(previous==null) "add" else JSONObject().put(".tag","update").put("update",previous.getString("rev"))
         val arg=JSONObject().put("path",path).put("mode",mode).put("autorename",false).put("strict_conflict",true)
         // Dropbox requires ASCII in HTTP header; encode non-ASCII code units.
         val ascii=arg.toString().map { if(it.code>127) "\\u%04x".format(it.code) else it.toString() }.joinToString("")
         guard()
-        val response=if(size<=150_000_000L) requestStream("https://content.dropboxapi.com/2/files/upload",size,open,
+        val response=try{if(size<=150_000_000L) requestStream("https://content.dropboxapi.com/2/files/upload",size,open,
             mapOf("Authorization" to "Bearer "+access,"Content-Type" to "application/octet-stream","Dropbox-API-Arg" to ascii))
-        else uploadSession(size,open,arg)
-        check(response.optString("content_hash")==hash) {"Dropbox content verification failed"}
+        else uploadSession(size,open,arg)}catch(e:DropboxFailure){if(e.status==409 && e.category in setOf("conflict","not_found","path_error"))throw ReportConflict("Remote report revision or destination conflict");throw e}
+        if(response.optString("content_hash")!=hash)throw ReportConflict("Dropbox content verification failed")
         return hash
     }
     // Interrupted sessions restart on the next attempt. The destination is never
