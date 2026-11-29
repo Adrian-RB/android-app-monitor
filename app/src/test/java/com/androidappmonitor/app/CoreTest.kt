@@ -45,6 +45,24 @@ class CoreTest {
         assertEquals(sha256(inner),DropboxHash.calculate(bytes))
         assertEquals(sha256(byteArrayOf()),DropboxHash.calculate(byteArrayOf()))
     }
+    @Test fun permissionUnknownAndKeyOrderAreNotFalseChanges(){
+        val a=JSONObject().put("p",true).put("q",false)
+        val b=JSONObject().put("q",false).put("p",JSONObject.NULL)
+        assertFalse(Diff.permissionChanged(a,b))
+        assertTrue(Diff.permissionChanged(a,JSONObject().put("p",false).put("q",false)))
+        assertTrue(Diff.permissionChanged(a,JSONObject().put("p",true)))
+    }
+    @Test fun destinationFolderIdentityMatters(){
+        assertNotEquals(OAuth.destinationBinding("account","/Reports","id:one"),OAuth.destinationBinding("account","/Reports","id:two"))
+        assertEquals(OAuth.destinationBinding("account","/Reports","id:one"),OAuth.destinationBinding("account","/reports","id:one"))
+    }
+    @Test fun hashStreamsAcrossBlockBoundary(){
+        val data=ByteArray(4*1024*1024+17){(it%251).toByte()}
+        val md=MessageDigest.getInstance("SHA-256")
+        val first=md.digest(data.copyOfRange(0,4*1024*1024))
+        val last=md.digest(data.copyOfRange(4*1024*1024,data.size))
+        assertEquals(sha256(first+last),DropboxHash.calculate(java.io.ByteArrayInputStream(data)))
+    }
     @Test fun pathValidation(){
         assertTrue(OAuth.validPath("/Reports/Phone"))
         assertFalse(OAuth.validPath("https://www.dropbox.com/shared"))

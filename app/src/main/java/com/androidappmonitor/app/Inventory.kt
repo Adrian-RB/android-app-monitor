@@ -31,6 +31,12 @@ object Diff {
         "permissions" to listOf("permissions"),
         "metadata" to listOf("label","installer","system","target_sdk","launcher")
     )
+    fun permissionChanged(a:JSONObject?,b:JSONObject?):Boolean {
+        if(a==null || b==null)return false
+        val ak=a.keys().asSequence().toSet();val bk=b.keys().asSequence().toSet()
+        if(ak!=bk)return true
+        return ak.any { !a.isNull(it) && !b.isNull(it) && a.opt(it)!=b.opt(it) }
+    }
     fun changes(old: Map<String, JSONObject>, fresh: Map<String, JSONObject>, baseline: Boolean, removed: Set<String>): List<Change> {
         if (!baseline) return emptyList()
         val result = mutableListOf<Change>()
@@ -42,7 +48,7 @@ object Diff {
                 result += Change("reinstalled",pkg,prev,next); continue
             }
             for ((kind,keys) in fields) {
-                if (keys.any { !prev.isNull(it) && !next.isNull(it) && prev.opt(it).toString() != next.opt(it).toString() })
+                if (keys.any { key -> if(key=="permissions") permissionChanged(prev.optJSONObject(key),next.optJSONObject(key)) else !prev.isNull(key) && !next.isNull(key) && prev.opt(key).toString() != next.opt(key).toString() })
                     result += Change(kind,pkg,prev,next)
             }
         }
@@ -85,6 +91,8 @@ fun inventory(c: Context): Map<String, JSONObject> {
             .put("permissions", JSONObject(permissions.keys().asSequence().sorted().associateWith { permissions.get(it) }))
         result[p.packageName] = data
     }
+    val confirm=pm.getInstalledPackages(flags).map { it.packageName }.toSet()
+    require(confirm==result.keys) {"Package inventory changed during scan; retry"}
     return result
 }
 fun sourceLabel(installer: String): String = when (installer) {

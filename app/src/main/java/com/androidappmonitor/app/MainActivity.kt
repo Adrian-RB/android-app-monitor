@@ -54,6 +54,10 @@ class MainActivity:ComponentActivity() {
         var consent by remember { mutableStateOf(settings.consent) }
         var active by remember { mutableStateOf(settings.active()) }
         var connected by remember { mutableStateOf(Vault(this).connected()) }
+        var authRequired by remember { mutableStateOf(false) }
+        var scanning by remember { mutableStateOf(false) }
+        var uploading by remember { mutableStateOf(false) }
+        var online by remember { mutableStateOf(false) }
         var page by remember { mutableStateOf("Home") }
         var message by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
@@ -72,6 +76,10 @@ class MainActivity:ComponentActivity() {
         suspend fun refresh() {
             view=withContext(Dispatchers.IO){db.view()}
             connected=withContext(Dispatchers.IO){Vault(this@MainActivity).connected()}
+            authRequired=withContext(Dispatchers.IO){db.authRequired()}
+            scanning=withContext(Dispatchers.IO){db.work("scanning")}
+            uploading=withContext(Dispatchers.IO){db.work("uploading")}
+            online=Jobs.networkAllowed(this@MainActivity)
             active=settings.active()
         }
         LaunchedEffect(Unit) {
@@ -82,7 +90,7 @@ class MainActivity:ComponentActivity() {
         }
         fun scan(){Jobs.scan(this,true);message="Scan and sync requested"}
         fun resume(){
-            if(consent && connected) {
+            if(consent && connected && !authRequired) {
                 settings.enabled=true;active=true
                 Jobs.start(this);Jobs.scan(this,true);message="Monitoring enabled"
             }
@@ -93,7 +101,8 @@ class MainActivity:ComponentActivity() {
                 Text(when(confirm) {
                     "Disconnect Dropbox?"->"Monitoring pauses. Local history is retained. Already uploaded reports remain in Dropbox."
                     "Clear local history?"->"This removes local change history only. Uploaded archives are not erased. Pending uploads must be resolved first."
-                    "Export inventory?"->"This file contains installed application names and permission information. Save it only to a trusted location."
+                    "Export inventory?"->"This file contains installed application names. Save it only to a trusted location."
+                    "Export full reports?"->"This archive contains installed applications, change history and permission information. Save it only to a trusted location."
                     else->"Monitoring will stop. You may enable it again at any time."
                 })
             },confirmButton={TextButton(onClick={
@@ -113,6 +122,10 @@ class MainActivity:ComponentActivity() {
                             Csv.table(Reports.columns,v.apps.map { a->Reports.columns.map { k->if(k=="source") sourceLabel(a.optString("installer")) else a.opt(k) } })
                         }
                         exportBytes=bytes;export.launch("Current_Apps.csv")
+                    }
+                    "Export full reports?"->scope.launch {
+                        val bytes=withContext(Dispatchers.IO){val v=db.fullView();Reports.zip(Reports.generate(v.apps,v.events,java.util.UUID.randomUUID().toString(),"manual-export",v.scan,v.upload,v.pending))}
+                        exportBytes=bytes;export.launch("Reports_"+java.time.Instant.now().toString().replace(':','-')+".zip")
                     }
                     else->pause()
                 }
@@ -158,12 +171,12 @@ class MainActivity:ComponentActivity() {
                 when(page){
                     "Home"->Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
                         val stale=runCatching{Instant.parse(view.scan).isBefore(Instant.now().minusSeconds(7200))}.getOrDefault(true)
-                        val status=when{!consent->"Setup required";!connected->"Dropbox not connected";!active->"Monitoring paused";view.error.isNotBlank()->"Attention required";view.pending>0->"Upload pending";stale->"Waiting for scan / delayed";else->"Monitoring active"}
+                        val status=when{!consent->"Setup required";!connected->"Dropbox not connected";authRequired->"Dropbox authorization required";!active->"Monitoring paused";scanning->"Scanning";uploading->"Synchronizing";!online && view.pending>0->"Offline / network restricted";view.error.isNotBlank()->"Attention required";view.pending>0->"Upload pending";stale->"Waiting for scan / delayed";else->"Monitoring active"}
                         Card(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp)){
                             Text(status,style=MaterialTheme.typography.titleLarge)
                             Text("Hourly checks • Upload on changes • Nightly full report")
                         }}
-                        if(!consent || !connected) Button(onClick={page="Settings"},modifier=Modifier.fillMaxWidth()){Text("Set up monitoring")}
+                        if(!consent || !connected || authRequired) Button(onClick={page="Settings"},modifier=Modifier.fillMaxWidth()){Text("Set up monitoring")}
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
                             Metric("Total",view.apps.size,Modifier.weight(1f))
                             Metric("User apps",view.apps.count{!it.optBoolean("system")},Modifier.weight(1f))
@@ -213,6 +226,7 @@ class MainActivity:ComponentActivity() {
                             DropdownMenu(expanded=expanded,onDismissRequest={expanded=false}){listOf("all","installed","removed","updated","reinstalled","enabled","permissions","metadata").forEach{f->DropdownMenuItem(text={Text(f)},onClick={filter=f;expanded=false})}} }
                         val events=view.events.asReversed().filter{filter=="all" || it.optString("kind")==filter}
                         if(events.isEmpty()) Text("No recorded changes.")
+                        Text("Showing up to 500 recent events. Complete history is in reports.",style=MaterialTheme.typography.bodySmall)
                         LazyColumn(Modifier.weight(1f)){items(events,key={it.optString("event_id")}){e->
                             Column(Modifier.fillMaxWidth().padding(vertical=10.dp)){
                                 Text(e.optString("label"),style=MaterialTheme.typography.titleMedium)
@@ -228,13 +242,15 @@ class MainActivity:ComponentActivity() {
                         else Text("Consent recorded. Monitoring only runs when enabled.")
                         Text("Device folder: "+runCatching{deviceFolder(this@MainActivity)}.getOrDefault("Unavailable"))
                         Text("Dropbox",style=MaterialTheme.typography.titleLarge)
-                        if(!connected){
+                        if(!connected || authRequired){
+                            if(authRequired) Text("Dropbox needs authorization again. Use the original account and folder. Pending reports are retained.",color=MaterialTheme.colorScheme.error)
                             var key by remember{mutableStateOf("")}
                             var path by remember{mutableStateOf("")}
                             var code by remember{mutableStateOf("")}
                             OutlinedTextField(key,{key=it},label={Text("Dropbox developer app key")},singleLine=true,modifier=Modifier.fillMaxWidth())
                             OutlinedTextField(path,{path=it},label={Text("Existing Dropbox folder path")},singleLine=true,modifier=Modifier.fillMaxWidth())
                             Button(enabled=consent&&!busy,onClick={
+                                if(active) pause()
                                 val result=runCatching{OAuth.start(this@MainActivity,key.trim(),path.trim())}
                                 result.onSuccess{uri->runCatching{startActivity(Intent(Intent.ACTION_VIEW,uri))}.onFailure{message="No browser available"}}
                                 result.onFailure{message="Check the app key and folder path"}
@@ -255,18 +271,19 @@ class MainActivity:ComponentActivity() {
                         }
                         Text("Monitoring",style=MaterialTheme.typography.titleLarge)
                         Text("Hourly scan. Immediate upload on detection. Nightly upload at midnight local time, subject to Android scheduling.")
-                        Button(enabled=connected&&consent&&!busy,onClick={if(active)confirm="Pause monitoring?" else resume()}){Text(if(active)"Pause monitoring" else "Enable monitoring")}
+                        Button(enabled=connected&&consent&&!busy&&!authRequired,onClick={if(active)confirm="Pause monitoring?" else resume()}){Text(if(active)"Pause monitoring" else "Enable monitoring")}
                         var wifi by remember{mutableStateOf(settings.wifi)}
                         var startup by remember{mutableStateOf(settings.launchScan)}
                         var system by remember{mutableStateOf(settings.includeSystem)}
                         var permissions by remember{mutableStateOf(settings.includePermissions)}
-                        Toggle("Wi-Fi / unmetered uploads only",wifi){wifi=it;settings.wifi=it;Jobs.sync(this@MainActivity)}
+                        Toggle("Wi-Fi / unmetered uploads only",wifi){wifi=it;settings.wifi=it;Jobs.networkChanged(this@MainActivity)}
                         Toggle("Scan on launch",startup){startup=it;settings.launchScan=it}
                         Text("Report inclusion changes affect future snapshots. Existing queued reports retain their original contents.")
                         Toggle("Include system apps in reports",system){system=it;settings.includeSystem=it}
                         Toggle("Include permissions in reports",permissions){permissions=it;settings.includePermissions=it}
                         Text("Maintenance",style=MaterialTheme.typography.titleLarge)
                         OutlinedButton(onClick={confirm="Export inventory?"},enabled=view.baseline){Text("Export current inventory")}
+                        OutlinedButton(onClick={confirm="Export full reports?"},enabled=view.baseline){Text("Export full reports ZIP")}
                         OutlinedButton(onClick={
                             exportBytes=JSONObject().put("build",BuildConfig.VERSION_NAME).put("consent",consent).put("enabled",active).put("connected",connected).put("pending_count",view.pending).put("last_scan",view.scan).put("last_upload",view.upload).put("error",view.error).toString(2).toByteArray()
                             export.launch("Monitor_Diagnostics.json")

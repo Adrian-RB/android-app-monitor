@@ -1,6 +1,10 @@
 package com.androidappmonitor.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.io.File
+import java.util.zip.ZipFile
 import androidx.work.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,12 +33,18 @@ object Jobs {
     }
     fun sync(c:Context) {
         val s=SettingsStore(c)
-        if(!s.active() || !Vault(c).connected()) return
+        if(!s.active() || !Vault(c).connected() || Store.get(c).authRequired() || Store.get(c).pendingCount()==0) return
         val r=OneTimeWorkRequestBuilder<UploadWorker>().setConstraints(Constraints.Builder()
             .setRequiredNetworkType(if(s.wifi) NetworkType.UNMETERED else NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL,30,TimeUnit.SECONDS).build()
-        WorkManager.getInstance(c).enqueueUniqueWork(UPLOAD,ExistingWorkPolicy.APPEND_OR_REPLACE,r)
+        WorkManager.getInstance(c).enqueueUniqueWork(UPLOAD,ExistingWorkPolicy.KEEP,r)
     }
+    fun networkAllowed(c:Context):Boolean {
+        val cm=c.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps=cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && (!SettingsStore(c).wifi || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+    }
+    fun networkChanged(c:Context){WorkManager.getInstance(c).cancelUniqueWork(UPLOAD);sync(c)}
     fun pause(c:Context){
         SettingsStore(c).enabled=false
         val w=WorkManager.getInstance(c)
@@ -48,13 +58,16 @@ class ScanWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
             val s=SettingsStore(applicationContext)
             if(!s.active() || !Vault(applicationContext).connected() || isStopped) return@withLock Result.success()
             val db=Store.get(applicationContext)
+            val epoch=s.epoch()
+            db.setWork("scanning",true)
             try {
                 val fresh=inventory(applicationContext)
-                val pending=db.scan(fresh,inputData.getBoolean("force",false),nightDate(),s.includeSystem,s.includePermissions) { s.active() && !isStopped && Vault(applicationContext).connected() }
+                val pending=db.scan(fresh,inputData.getBoolean("force",false),nightDate(),s.includeSystem,s.includePermissions) { s.active() && !isStopped && s.epoch()==epoch && Vault(applicationContext).connected() }
                 if(pending) Jobs.sync(applicationContext)
                 Result.success()
             } catch(e:kotlinx.coroutines.CancellationException){throw e}
             catch(_:Exception){ db.error("Inventory or report preparation failed",true);Result.retry() }
+            finally {db.setWork("scanning",false)}
         }
     }
 }
@@ -63,37 +76,61 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
     override suspend fun doWork():Result=withContext(Dispatchers.IO) {
         Jobs.uploads.withLock {
             val c=applicationContext;val s=SettingsStore(c);val db=Store.get(c)
-            if(!s.active() || isStopped) return@withLock Result.success()
+            if(!s.active() || isStopped || db.authRequired()) return@withLock Result.success()
+            if(!Jobs.networkAllowed(c)) return@withLock Result.retry()
+            val epoch=s.epoch()
+            db.setWork("uploading",true)
             try {
                 val auth=Vault(c).read("auth") ?: return@withLock Result.success()
-                val expected=sha256((auth.getString("account")+"\n"+auth.getString("path").lowercase(java.util.Locale.ROOT)).toByteArray())
-                fun guard(){check(s.active() && !isStopped && s.binding==expected && Vault(c).connected()){"Monitoring paused or disconnected"}}
+                val expected=OAuth.destinationBinding(auth.getString("account"),auth.getString("path"),auth.getString("root_id"))
+                fun guard(){check(s.active() && !isStopped && s.epoch()==epoch && s.binding==expected && Vault(c).connected() && Jobs.networkAllowed(c)){"Monitoring paused or disconnected"}}
                 guard()
                 if(db.next()==null) return@withLock Result.success()
                 val client=DropboxHttp(OAuth.refresh(auth),::guard)
                 val root=auth.getString("path")+"/"+deviceFolder(c)
-                client.folder(root);client.folder(root+"/Archive");client.folder(root+"/Latest")
+                require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id")) {"Dropbox root identity changed"}
+                require(client.metadata(root).getString("id")==auth.getString("device_id")) {"Dropbox device folder identity changed"}
+                client.folder(root+"/Archive");client.folder(root+"/Latest")
                 while(true){
                     guard()
                     val p=db.next() ?: break
                     client.folder(root+"/Archive/"+p.archive.substringBefore('/'))
-                    client.upload(root+"/Archive/"+p.archive,p.bytes,true)
-                    val files=Reports.unzip(p.bytes)
-                    val status=JSONObject(String(files.getValue("Sync_Status.json"),Charsets.UTF_8))
-                    for((name,bytes) in files) if(name!="Sync_Status.json") client.upload(root+"/Latest/"+name,bytes,false)
-                    // Latest is only committed when the marker has been verified. The archive remains a frozen scan snapshot.
-                    status.put("state","committed").put("archive_path","Archive/"+p.archive).put("last_successful_upload",nowIso())
-                    client.upload(root+"/Latest/Sync_Status.json",status.toString(2).toByteArray(),false)
+                    require(p.file.isFile) {"Local report payload missing"}
+                    require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id"))
+                    require(client.metadata(root).getString("id")==auth.getString("device_id"))
+                    client.upload(root+"/Archive/"+p.archive,p.file,true)
+                    val names=listOf("Current_Apps.csv","New_Apps.csv","Removed_Apps.csv","Updated_Apps.csv","All_Changes.csv","Permissions.csv","Summary.txt")
+                    ZipFile(p.file).use { zip ->
+                        val status=JSONObject(zip.getInputStream(zip.getEntry("Sync_Status.json")).bufferedReader().use{it.readText()})
+                        for(name in names) {
+                            guard()
+                            val tmp=File.createTempFile("report-",".part",c.cacheDir)
+                            try {
+                                zip.getInputStream(zip.getEntry(name)).use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                                val hash=client.upload(root+"/Latest/"+name,tmp,false,db.expected(name))
+                                db.rememberRemote(name,hash)
+                            } finally { tmp.delete() }
+                        }
+                        val stamp=db.publication(p)
+                        status.put("state","committed").put("archive_path","Archive/"+p.archive).put("publication_started_at",stamp).put("last_successful_upload",stamp)
+                        val marker=status.toString(2).toByteArray()
+                        val markerHash=client.upload(root+"/Latest/Sync_Status.json",marker,false,db.expected("Sync_Status.json"))
+                        db.rememberRemote("Sync_Status.json",markerHash)
+                        for(name in names+"Sync_Status.json"){
+                            guard()
+                            require(client.metadata(root+"/Latest/"+name).optString("content_hash")==db.expected(name)) {"Published report verification failed"}
+                        }
+                    }
                     guard();db.complete(p)
                 }
                 Result.success()
             } catch(e:kotlinx.coroutines.CancellationException){throw e}
             catch(e:DropboxFailure){
                 db.error(if(e.status==401 || e.status==400) "Dropbox authorization or configuration requires attention" else "Dropbox upload failed ("+e.status+")")
-                if(e.status==401 || e.status==400 || e.status==403) Result.failure() else Result.retry()
+                if(e.status==401 || e.status==400 || e.status==403) {db.setAuthRequired(true);Result.failure()} else Result.retry()
             } catch(_:Exception){
-                if(!s.active() || isStopped) Result.success() else {db.error("Upload pending; retrying (network, destination, or storage error)");Result.retry()}
-            }
+                if(!s.active() || isStopped) Result.success() else {db.error("Upload pending; check network, destination conflict or storage limits");Result.retry()}
+            } finally {db.setWork("uploading",false)}
         }
     }
 }

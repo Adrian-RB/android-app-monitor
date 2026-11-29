@@ -10,13 +10,15 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.io.File
+import java.io.FileOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipOutputStream
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipEntry
 
-data class Pending(val seq: Long, val id: String, val archive: String, val bytes: ByteArray)
+data class Pending(val seq: Long, val id: String, val archive: String, val file: File, val publication: String)
 data class ViewState(val apps: List<JSONObject>, val events: List<JSONObject>, val pending: Int,
     val scan: String, val upload: String, val error: String, val baseline: Boolean)
 object Csv {
@@ -72,7 +74,9 @@ object Reports {
     }
 }
 
-class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationContext,"monitor.db",null,1) {
+class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationContext,"monitor.db",null,2) {
+    private val spool = File(c.noBackupFilesDir,"report-spool").apply { mkdirs() }
+    private fun payload(id:String)=File(spool,id+".zip")
     companion object {
         @Volatile private var instance: Store? = null
         fun get(c: Context): Store = instance ?: synchronized(this) { instance ?: Store(c).also { instance=it } }
@@ -82,24 +86,143 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         db.execSQL("CREATE TABLE apps(pkg TEXT PRIMARY KEY,data TEXT NOT NULL)")
         db.execSQL("CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT,data TEXT NOT NULL)")
         db.execSQL("CREATE TABLE removed(pkg TEXT PRIMARY KEY)")
-        db.execSQL("CREATE TABLE queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,path TEXT NOT NULL,payload BLOB NOT NULL)")
+        db.execSQL("CREATE TABLE queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,path TEXT NOT NULL,publication TEXT NOT NULL)")
         db.execSQL("CREATE TABLE scan_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT,observed TEXT NOT NULL,result TEXT NOT NULL)")
         db.execSQL("CREATE TABLE sync_history(seq INTEGER PRIMARY KEY AUTOINCREMENT,generation TEXT NOT NULL,completed TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE nights(day TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE remote_files(name TEXT PRIMARY KEY, hash TEXT NOT NULL)")
         put(db,"epoch",UUID.randomUUID().toString())
     }
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) { error("Missing database migration") }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        require(oldVersion==1 && newVersion==2) {"Missing database migration"}
+        db.execSQL("ALTER TABLE queue RENAME TO queue_v1")
+        db.execSQL("CREATE TABLE queue(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,path TEXT NOT NULL,publication TEXT NOT NULL)")
+        db.rawQuery("SELECT seq,id,path,payload FROM queue_v1",null).use { cur ->
+            while(cur.moveToNext()){
+                val id=cur.getString(1)
+                writePayload(id,cur.getBlob(3))
+                db.insertOrThrow("queue",null,ContentValues().apply { put("seq",cur.getLong(0));put("id",id);put("path",cur.getString(2));put("publication","") })
+            }
+        }
+        db.execSQL("DROP TABLE queue_v1")
+        db.execSQL("CREATE TABLE nights(day TEXT PRIMARY KEY)")
+        db.execSQL("CREATE TABLE remote_files(name TEXT PRIMARY KEY, hash TEXT NOT NULL)")
+        val day=meta(db,"night")
+        if(day.isNotBlank()) db.insertOrThrow("nights",null,ContentValues().apply { put("day",day) })
+    }
+    private fun writePayload(id:String,bytes:ByteArray) {
+        val tmp=File(spool,id+".tmp")
+        FileOutputStream(tmp).use { it.write(bytes);it.fd.sync() }
+        check(tmp.renameTo(payload(id))) {"Could not finalize report"}
+    }
+    private fun writeGeneration(db:SQLiteDatabase,id:String,at:String,includeSystem:Boolean,includePermissions:Boolean) {
+        val tmp=File(spool,id+".tmp")
+        val checksums=JSONObject()
+        val summaryRecent=java.util.ArrayDeque<String>()
+        var total=0;var systems=0
+        fun read(sql:String,action:(JSONObject)->Unit){
+            db.rawQuery(sql,null).use { c -> while(c.moveToNext())action(JSONObject(c.getString(0))) }
+        }
+        fun appAllowed(a:JSONObject)=includeSystem || !a.optBoolean("system")
+        fun eventAllowed(e:JSONObject)=includeSystem || !(e.optJSONObject("after")?:e.optJSONObject("before"))?.optBoolean("system",false).let{it==true}
+        FileOutputStream(tmp).use { raw ->
+            ZipOutputStream(raw).use { zip ->
+                fun entry(name:String,includeHash:Boolean=true,action:((ByteArray)->Unit)->Unit){
+                    zip.putNextEntry(ZipEntry(name))
+                    val md=java.security.MessageDigest.getInstance("SHA-256")
+                    action { bytes -> zip.write(bytes);md.update(bytes) }
+                    zip.closeEntry()
+                    if(includeHash)checksums.put(name,md.digest().joinToString(""){"%02x".format(it.toInt() and 255)})
+                }
+                fun row(values:List<Any?>,write:(ByteArray)->Unit){
+                    write((values.joinToString(","){Csv.cell(it)}+"\r\n").toByteArray(Charsets.UTF_8))
+                }
+                entry("Current_Apps.csv"){ write ->
+                    row(Reports.columns,write)
+                    read("SELECT data FROM apps ORDER BY pkg"){a ->
+                        if(appAllowed(a)){
+                            total++;if(a.optBoolean("system"))systems++
+                            row(Reports.columns.map{k->if(k=="source")sourceLabel(a.optString("installer"))else a.opt(k)},write)
+                        }
+                    }
+                }
+                val kinds=linkedMapOf("New_Apps.csv" to setOf("installed","reinstalled"),"Removed_Apps.csv" to setOf("removed"),"Updated_Apps.csv" to setOf("updated"),"All_Changes.csv" to emptySet())
+                for((name,accepted) in kinds)entry(name){write ->
+                    row(Reports.eventColumns,write)
+                    read("SELECT data FROM events ORDER BY seq"){e->
+                        if(eventAllowed(e) && (accepted.isEmpty() || e.optString("kind") in accepted)){
+                            if(!includePermissions){e.optJSONObject("before")?.remove("permissions");e.optJSONObject("after")?.remove("permissions")}
+                            row(Reports.eventColumns.map{e.opt(it)},write)
+                            if(name=="All_Changes.csv"){
+                                if(summaryRecent.size==20)summaryRecent.removeFirst()
+                                val a=e.optJSONObject("after")?:e.optJSONObject("before")
+                                summaryRecent.addLast(listOf(e.optString("observed_at"),e.optString("kind"),e.optString("label"),sourceLabel(a?.optString("installer").orEmpty())).joinToString(" | ").replace('\n',' ').replace('\r',' '))
+                            }
+                        }
+                    }
+                }
+                entry("Permissions.csv"){write->
+                    row(listOf("package","requested_permission","granted"),write)
+                    if(includePermissions)read("SELECT data FROM apps ORDER BY pkg"){a->
+                        if(appAllowed(a))a.optJSONObject("permissions")?.let{p->
+                            for(name in p.keys().asSequence().sorted())row(listOf(a.optString("package"),name,p.opt(name)),write)
+                        }
+                    }
+                }
+                entry("Summary.txt"){write->
+                    val summary="Android App Monitor\nGeneration: "+id+"\nHistory epoch: "+meta(db,"epoch")+"\nScanned UTC: "+at+
+                        "\nTotal: "+total+"\nSystem: "+systems+"\nUser: "+(total-systems)+"\nPrevious verified upload: "+meta(db,"upload")+
+                        "\nRecent changes:\n"+summaryRecent.toList().asReversed().joinToString("\n")+"\n"
+                    write(summary.toByteArray(Charsets.UTF_8))
+                }
+                entry("Sync_Status.json",false){write->
+                    write(JSONObject().put("schema",1).put("build",BuildConfig.VERSION_NAME).put("generation_id",id)
+                        .put("history_epoch",meta(db,"epoch")).put("last_successful_scan",at)
+                        .put("previous_successful_upload",meta(db,"upload")).put("last_error_at_scan",meta(db,"error"))
+                        .put("monitoring","enabled_at_scan").put("pending_generations_at_scan",count(db)+1)
+                        .put("schedule","hourly; nightly phone-local midnight").put("state","snapshot").put("sha256",checksums)
+                        .toString(2).toByteArray(Charsets.UTF_8))
+                }
+                zip.finish();zip.flush();raw.fd.sync()
+            }
+        }
+        check(tmp.renameTo(payload(id))) {"Could not finalize report"}
+    }
+    private fun cleanOrphans(db:SQLiteDatabase) {
+        val ids=db.rawQuery("SELECT id FROM queue",null).use { cur -> buildSet { while(cur.moveToNext()) add(cur.getString(0)) } }
+        spool.listFiles()?.filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".zip") && it.name.removeSuffix(".zip") !in ids) }?.forEach { it.delete() }
+    }
+    @Synchronized fun expected(name:String):String? = readableDatabase.rawQuery("SELECT hash FROM remote_files WHERE name=?",arrayOf(name)).use { if(it.moveToFirst())it.getString(0) else null }
+    @Synchronized fun rememberRemote(name:String,hash:String) {
+        check(writableDatabase.insertWithOnConflict("remote_files",null,ContentValues().apply { put("name",name);put("hash",hash) },SQLiteDatabase.CONFLICT_REPLACE)!=-1L)
+    }
+    @Synchronized fun publication(p:Pending):String {
+        if(p.publication.isNotBlank())return p.publication
+        val at=nowIso()
+        check(writableDatabase.update("queue",ContentValues().apply { put("publication",at) },"id=?",arrayOf(p.id))==1)
+        return at
+    }
+    @Synchronized fun fullView():ViewState = readView(false)
+    @Synchronized fun pendingCount():Int=count(readableDatabase)
+    @Synchronized fun setAuthRequired(value:Boolean){put(writableDatabase,"auth_required",if(value)"yes" else "")}
+    @Synchronized fun authRequired():Boolean=meta(readableDatabase,"auth_required")=="yes"
+    @Synchronized fun setWork(kind:String,value:Boolean){put(writableDatabase,kind,if(value)"yes" else "")}
+    @Synchronized fun work(kind:String):Boolean=meta(readableDatabase,kind)=="yes"
+
     private fun put(db: SQLiteDatabase,k: String,v: String) {
-        db.insertWithOnConflict("meta",null,ContentValues().apply { put("k",k);put("v",v) },SQLiteDatabase.CONFLICT_REPLACE)
+        check(db.insertWithOnConflict("meta",null,ContentValues().apply { put("k",k);put("v",v) },SQLiteDatabase.CONFLICT_REPLACE)!=-1L)
     }
     private fun meta(db: SQLiteDatabase,k: String): String = db.rawQuery("SELECT v FROM meta WHERE k=?",arrayOf(k)).use { if(it.moveToFirst()) it.getString(0) else "" }
     private fun rows(db: SQLiteDatabase,sql: String): List<JSONObject> = db.rawQuery(sql,null).use { cur -> buildList { while(cur.moveToNext()) add(JSONObject(cur.getString(0))) } }
     private fun count(db: SQLiteDatabase): Int = db.rawQuery("SELECT COUNT(*) FROM queue",null).use { it.moveToFirst();it.getInt(0) }
-    @Synchronized fun view(): ViewState {
+    @Synchronized fun view(): ViewState = readView(true)
+    private fun readView(limited:Boolean):ViewState {
         val db=readableDatabase
-        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,"SELECT data FROM events ORDER BY seq"),count(db),meta(db,"scan"),meta(db,"upload"),meta(db,"error"),meta(db,"baseline")=="yes")
+        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,if(limited)"SELECT data FROM (SELECT seq,data FROM events ORDER BY seq DESC LIMIT 500) ORDER BY seq" else "SELECT data FROM events ORDER BY seq"),count(db),meta(db,"scan"),meta(db,"upload"),listOf(meta(db,"scan_error"),meta(db,"error")).filter{it.isNotBlank()}.joinToString(" • "),meta(db,"baseline")=="yes")
     }
     @Synchronized fun scan(fresh: Map<String,JSONObject>, force: Boolean, nightly: String, includeSystem: Boolean, includePermissions: Boolean, allowed: ()->Boolean): Boolean {
         val db=writableDatabase
+        cleanOrphans(db)
         db.beginTransaction()
         try {
             if (!allowed()) return false
@@ -108,12 +231,12 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
             val removed=db.rawQuery("SELECT pkg FROM removed",null).use { cur -> buildSet { while(cur.moveToNext()) add(cur.getString(0)) } }
             val hadBaseline=meta(db,"baseline")=="yes"
             val changes=Diff.changes(old,fresh,hadBaseline,removed)
-            val nightDue=meta(db,"night")!=nightly
+            val nightDue=db.rawQuery("SELECT 1 FROM nights WHERE day=?",arrayOf(nightly)).use { !it.moveToFirst() }
             for ((pkg,a) in fresh) {
                 val prior=old[pkg]
                 a.put("first_observed",if(prior!=null && prior.optLong("first_install_ms")==a.optLong("first_install_ms")) prior.optString("first_observed",at) else at)
                 a.put("last_observed",at)
-                db.insertWithOnConflict("apps",null,ContentValues().apply { put("pkg",pkg);put("data",a.toString()) },SQLiteDatabase.CONFLICT_REPLACE)
+                check(db.insertWithOnConflict("apps",null,ContentValues().apply { put("pkg",pkg);put("data",a.toString()) },SQLiteDatabase.CONFLICT_REPLACE)!=-1L)
             }
             for (change in changes) {
                 val e=JSONObject().put("event_id",UUID.randomUUID().toString()).put("observed_at",at)
@@ -125,30 +248,23 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
                     db.insertWithOnConflict("removed",null,ContentValues().apply { put("pkg",change.pkg) },SQLiteDatabase.CONFLICT_IGNORE)
                 }
             }
-            put(db,"baseline","yes");put(db,"scan",at);put(db,"error","")
+            put(db,"baseline","yes");put(db,"scan",at);put(db,"scan_error","")
             db.insertOrThrow("scan_runs",null,ContentValues().apply { put("observed",at);put("result","success") })
             val dirty = !hadBaseline || changes.isNotEmpty() || nightDue || force
             if (dirty) {
                 val id=UUID.randomUUID().toString()
                 val stamp=DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss-SSS").withZone(ZoneOffset.UTC).format(Instant.parse(at))
                 val path=stamp.take(10)+"/"+stamp+"_"+id.take(8)+".zip"
-                val apps=rows(db,"SELECT data FROM apps ORDER BY pkg").filter { includeSystem || !it.optBoolean("system") }
-                val events=rows(db,"SELECT data FROM events ORDER BY seq").filter { e ->
-                    includeSystem || !(e.optJSONObject("after")?:e.optJSONObject("before"))?.optBoolean("system",false).let { it==true }
-                }
-                fun strip(a:JSONObject) { if(!includePermissions) a.remove("permissions") }
-                apps.forEach(::strip)
-                events.forEach { e -> e.optJSONObject("before")?.let(::strip);e.optJSONObject("after")?.let(::strip) }
-                val payload=Reports.zip(Reports.generate(apps,events,id,meta(db,"epoch"),at,meta(db,"upload"),count(db)+1))
-                db.insertOrThrow("queue",null,ContentValues().apply { put("id",id);put("path",path);put("payload",payload) })
-                if(nightDue) put(db,"night",nightly)
+                writeGeneration(db,id,at,includeSystem,includePermissions)
+                db.insertOrThrow("queue",null,ContentValues().apply { put("id",id);put("path",path);put("publication","") })
+                if(nightDue) db.insertOrThrow("nights",null,ContentValues().apply { put("day",nightly) })
             }
             if (!allowed()) return false
             db.setTransactionSuccessful()
             return dirty || count(db)>0
         } finally { db.endTransaction() }
     }
-    @Synchronized fun next(): Pending? = readableDatabase.rawQuery("SELECT seq,id,path,payload FROM queue ORDER BY seq LIMIT 1",null).use { if(it.moveToFirst()) Pending(it.getLong(0),it.getString(1),it.getString(2),it.getBlob(3)) else null }
+    @Synchronized fun next(): Pending? = readableDatabase.rawQuery("SELECT seq,id,path,publication FROM queue ORDER BY seq LIMIT 1",null).use { if(it.moveToFirst()) Pending(it.getLong(0),it.getString(1),it.getString(2),payload(it.getString(1)),it.getString(3)) else null }
     @Synchronized fun complete(p: Pending) {
         val db=writableDatabase
         db.beginTransaction()
@@ -160,9 +276,10 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        cleanOrphans(db)
     }
     @Synchronized fun error(code: String, scan: Boolean=false) {
-        val db=writableDatabase;put(db,"error",code)
+        val db=writableDatabase;put(db,if(scan)"scan_error" else "error",code)
         if(scan) db.insertOrThrow("scan_runs",null,ContentValues().apply { put("observed",nowIso());put("result",code) })
     }
     @Synchronized fun clearHistory() {
@@ -171,7 +288,7 @@ class Store private constructor(c: Context): SQLiteOpenHelper(c.applicationConte
         try {
             require(count(db)==0) { "Pending uploads must be resolved first" }
             db.delete("events",null,null);db.delete("removed",null,null)
-            put(db,"epoch",UUID.randomUUID().toString());put(db,"night","")
+            put(db,"epoch",UUID.randomUUID().toString())
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }

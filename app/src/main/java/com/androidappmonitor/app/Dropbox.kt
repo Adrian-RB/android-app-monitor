@@ -6,6 +6,9 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.io.ByteArrayInputStream
 import java.net.URL
 import java.net.URLEncoder
 import java.net.HttpURLConnection
@@ -21,26 +24,27 @@ class SettingsStore(c: Context) {
     private val p=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
     var consent: Boolean
         get()=p.getBoolean("consent",false)
-        set(v){p.edit().putBoolean("consent",v).commit()}
+        set(v){check(p.edit().putBoolean("consent",v).commit())}
     var enabled: Boolean
         get()=p.getBoolean("enabled",false)
-        set(v){p.edit().putBoolean("enabled",v).commit()}
+        set(v){check(p.edit().putBoolean("enabled",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
     var wifi: Boolean
         get()=p.getBoolean("wifi",false)
-        set(v){p.edit().putBoolean("wifi",v).commit()}
+        set(v){check(p.edit().putBoolean("wifi",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
     var launchScan: Boolean
         get()=p.getBoolean("launch_scan",true)
-        set(v){p.edit().putBoolean("launch_scan",v).commit()}
+        set(v){check(p.edit().putBoolean("launch_scan",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
     var includeSystem: Boolean
         get()=p.getBoolean("system",true)
-        set(v){p.edit().putBoolean("system",v).commit()}
+        set(v){check(p.edit().putBoolean("system",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
     var includePermissions: Boolean
         get()=p.getBoolean("permissions",true)
-        set(v){p.edit().putBoolean("permissions",v).commit()}
+        set(v){check(p.edit().putBoolean("permissions",v).putString("epoch",java.util.UUID.randomUUID().toString()).commit())}
     var binding: String
         get()=p.getString("binding","") ?: ""
-        set(v){p.edit().putString("binding",v).commit()}
+        set(v){check(p.edit().putString("binding",v).commit())}
     fun active()=consent && enabled
+    fun epoch()=p.getString("epoch","") ?: ""
 }
 
 private fun b64(b:ByteArray)=Base64.encodeToString(b,Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -74,14 +78,18 @@ class Vault(c: Context) {
 class DropboxFailure(val status:Int,val category:String):Exception("Dropbox "+status+" "+category)
 
 object DropboxHash {
-    fun calculate(data:ByteArray):String {
+    fun calculate(data:ByteArray):String = ByteArrayInputStream(data).use { calculate(it) }
+    fun calculate(file:File):String = file.inputStream().use { calculate(it) }
+    fun calculate(input:InputStream):String {
         val outer=MessageDigest.getInstance("SHA-256")
         val block=4*1024*1024
-        var offset=0
-        while(offset<data.size) {
-            val size=minOf(block,data.size-offset)
+        val buffer=ByteArray(block)
+        while(true) {
+            var size=0
+            while(size<block){val n=input.read(buffer,size,block-size);if(n<0)break;size+=n}
+            if(size==0)break
             val inner=MessageDigest.getInstance("SHA-256")
-            inner.update(data,offset,size);outer.update(inner.digest());offset+=size
+            inner.update(buffer,0,size);outer.update(inner.digest())
         }
         return outer.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
@@ -112,20 +120,27 @@ object OAuth {
         val auth=JSONObject().put("key",pending.getString("key")).put("path",pending.getString("path"))
             .put("account",token.getString("account_id")).put("refresh",token.getString("refresh_token"))
         val settings=SettingsStore(c)
-        val binding=sha256((auth.getString("account")+"\n"+auth.getString("path").lowercase(java.util.Locale.ROOT)).toByteArray())
-        require(settings.binding.isEmpty() || settings.binding==binding) {"Destination differs from the existing history; use the original account and folder"}
+        val priorBinding=settings.binding
         check(settings.consent) {"Consent was withdrawn"}
         val client=DropboxHttp(token.getString("access_token")) { check(settings.consent) }
         val path=auth.getString("path")
         val root=client.metadata(path)
         require(root.optString(".tag")=="folder") {"The selected destination is not a folder"}
+        val rootId=root.getString("id")
+        val binding=destinationBinding(auth.getString("account"),path,rootId)
+        val legacy=sha256((auth.getString("account")+"\n"+path.lowercase(java.util.Locale.ROOT)).toByteArray())
+        require(priorBinding.isEmpty() || priorBinding==binding || priorBinding==legacy) {"Destination differs from the existing history; use the original account and folder"}
+        auth.put("root_id",rootId)
         val device=path+"/"+deviceFolder(c)
         client.folder(device)
+        auth.put("device_id",client.metadata(device).getString("id"))
+        require(client.metadata(path).getString("id")==rootId) {"Destination changed during setup"}
         // Verify write access using only a generic marker, no app inventory.
         val marker="Android App Monitor connection test\n".toByteArray()
         client.upload(device+"/Connection_Test.txt",marker,immutable=true)
         settings.binding=binding
         vault.write("auth",auth)
+        Store.get(c).setAuthRequired(false)
         vault.clear("pending")
     }
     fun disconnect(c:Context):Boolean {
@@ -141,18 +156,20 @@ object OAuth {
         finally { vault.clear("auth");vault.clear("pending") }
         return revoked
     }
+    fun destinationBinding(account:String,path:String,rootId:String)=sha256((account+"\n"+path.lowercase(java.util.Locale.ROOT)+"\n"+rootId).toByteArray())
     fun refresh(auth:JSONObject):String = DropboxHttp.token(mapOf("grant_type" to "refresh_token","refresh_token" to auth.getString("refresh"),"client_id" to auth.getString("key"))).getString("access_token")
 }
 
 class DropboxHttp(private val access:String,private val guard:()->Unit) {
     companion object {
-        private fun request(url:String,body:ByteArray,headers:Map<String,String>):JSONObject {
+        private fun request(url:String,body:ByteArray,headers:Map<String,String>):JSONObject = requestStream(url,body.size.toLong(),{ByteArrayInputStream(body)},headers)
+        private fun requestStream(url:String,size:Long,open:()->InputStream,headers:Map<String,String>):JSONObject {
             val conn=URL(url).openConnection() as HttpURLConnection
             try {
                 conn.requestMethod="POST";conn.instanceFollowRedirects=false;conn.connectTimeout=20000;conn.readTimeout=30000
                 conn.doOutput=true;headers.forEach { (k,v)->conn.setRequestProperty(k,v) }
-                conn.setFixedLengthStreamingMode(body.size)
-                conn.outputStream.use { it.write(body) }
+                conn.setFixedLengthStreamingMode(size)
+                conn.outputStream.use { out -> open().use { it.copyTo(out) } }
                 val status=conn.responseCode
                 val stream=if(status in 200..299) conn.inputStream else conn.errorStream
                 val raw=stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
@@ -181,23 +198,51 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
         try { rpc("files/create_folder_v2",JSONObject().put("path",path).put("autorename",false)) }
         catch(e:DropboxFailure) { if(e.status!=409 || existing(path)?.optString(".tag")!="folder") throw e }
     }
-    fun upload(path:String,data:ByteArray,immutable:Boolean) {
+    fun upload(path:String,data:ByteArray,immutable:Boolean,expected:String?=null):String = uploadStream(path,data.size.toLong(),{ByteArrayInputStream(data)},DropboxHash.calculate(data),immutable,expected)
+    fun upload(path:String,file:File,immutable:Boolean,expected:String?=null):String = uploadStream(path,file.length(),{file.inputStream()},DropboxHash.calculate(file),immutable,expected)
+    private fun uploadStream(path:String,size:Long,open:()->InputStream,hash:String,immutable:Boolean,expected:String?):String {
         guard()
-        val hash=DropboxHash.calculate(data)
         val previous=existing(path)
         if(previous!=null) {
             require(previous.optString(".tag")=="file") {"File path conflict"}
-            if(previous.optString("content_hash")==hash) return
-            require(!immutable) {"Archive conflict; existing content differs"}
+            if(previous.optString("content_hash")==hash) return hash
+            require(!immutable && expected!=null && previous.optString("content_hash")==expected) {"Remote report conflict; existing content differs"}
         }
+        require(previous!=null || expected==null) {"Previously published report is missing"}
         val mode:Any=if(previous==null) "add" else JSONObject().put(".tag","update").put("update",previous.getString("rev"))
         val arg=JSONObject().put("path",path).put("mode",mode).put("autorename",false).put("strict_conflict",true)
         // Dropbox requires ASCII in HTTP header; encode non-ASCII code units.
         val ascii=arg.toString().map { if(it.code>127) "\\u%04x".format(it.code) else it.toString() }.joinToString("")
         guard()
-        val response=request("https://content.dropboxapi.com/2/files/upload",data,
+        val response=if(size<=150_000_000L) requestStream("https://content.dropboxapi.com/2/files/upload",size,open,
             mapOf("Authorization" to "Bearer "+access,"Content-Type" to "application/octet-stream","Dropbox-API-Arg" to ascii))
+        else uploadSession(size,open,arg)
         check(response.optString("content_hash")==hash) {"Dropbox content verification failed"}
+        return hash
     }
-    fun revoke(){rpc("auth/token/revoke",JSONObject())}
+    // Interrupted sessions restart on the next attempt. The destination is never
+    // committed until all bytes are sent, and its prior revision is still checked.
+    private fun uploadSession(size:Long,open:()->InputStream,commit:JSONObject):JSONObject {
+        fun send(method:String,arg:JSONObject,bytes:ByteArray):JSONObject{
+            guard()
+            val header=arg.toString().map{if(it.code>127)"\\u%04x".format(it.code)else it.toString()}.joinToString("")
+            return request("https://content.dropboxapi.com/2/files/"+method,bytes,mapOf("Authorization" to "Bearer "+access,"Content-Type" to "application/octet-stream","Dropbox-API-Arg" to header))
+        }
+        val session=send("upload_session/start",JSONObject().put("close",false),byteArrayOf()).getString("session_id")
+        var offset=0L
+        fun cursor()=JSONObject().put("session_id",session).put("offset",offset)
+        open().use{input->
+            val buffer=ByteArray(4*1024*1024)
+            while(offset<size){
+                val target=minOf(buffer.size.toLong(),size-offset).toInt()
+                var n=0
+                while(n<target){val count=input.read(buffer,n,target-n);check(count>0){"Report changed while uploading"};n+=count}
+                send("upload_session/append_v2",JSONObject().put("cursor",cursor()).put("close",false),if(n==buffer.size)buffer else buffer.copyOf(n))
+                offset+=n
+            }
+            check(input.read()==-1){"Report changed while uploading"}
+        }
+        return send("upload_session/finish",JSONObject().put("cursor",cursor()).put("commit",commit),byteArrayOf())
+    }
+    fun revoke(){guard();request("https://api.dropboxapi.com/2/auth/token/revoke",byteArrayOf(),mapOf("Authorization" to "Bearer "+access))}
 }

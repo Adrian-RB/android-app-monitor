@@ -13,8 +13,38 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Require persistent signing configuration
+        env:
+          KEYSTORE_B64: ${{ secrets.MONITOR_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.MONITOR_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MONITOR_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.MONITOR_KEY_PASSWORD }}
+          CERT_SHA256: ${{ vars.MONITOR_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_B64" && test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" && test -n "$CERT_SHA256"
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/monitor.jks"
+          echo "MONITOR_KEYSTORE=$RUNNER_TEMP/monitor.jks" >> "$GITHUB_ENV"
+      - name: Test, lint and build signed release APK
+        env:
+          MONITOR_STORE_PASSWORD: ${{ secrets.MONITOR_STORE_PASSWORD }}
+          MONITOR_KEY_ALIAS: ${{ secrets.MONITOR_KEY_ALIAS }}
+          MONITOR_KEY_PASSWORD: ${{ secrets.MONITOR_KEY_PASSWORD }}
+        run: gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+      - name: Verify signing certificate
+        env:
+          CERT_SHA256: ${{ vars.MONITOR_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          tool=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          actual=$("$tool" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          test "$(echo "$actual" | tr '[:upper:]' '[:lower:]')" = "$(echo "$CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':')"
       - uses: actions/upload-artifact@v4
         with:
-          name: android-app-monitor-v0.0.1-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: android-app-monitor-v0.0.1
+          path: app/build/outputs/apk/release/app-release.apk
+      - name: Remove temporary signing file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/monitor.jks"
