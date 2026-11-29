@@ -1,0 +1,54 @@
+package com.androidappmonitor.app
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.security.MessageDigest
+
+class CoreTest {
+    private fun app(version:Int=1, install:Long=10, enabled:Boolean=true)=JSONObject()
+        .put("package","example.app").put("label","Example").put("version_code",version)
+        .put("first_install_ms",install).put("enabled",enabled).put("permissions",JSONObject().put("example.permission",true))
+    @Test fun baselineIsNotInstallation(){assertTrue(Diff.changes(emptyMap(),mapOf("example.app" to app()),false,emptySet()).isEmpty())}
+    @Test fun unchangedHasNoEvents(){assertTrue(Diff.changes(mapOf("example.app" to app()),mapOf("example.app" to app()),true,emptySet()).isEmpty())}
+    @Test fun detectsInstallRemoveAndReinstall(){
+        val current=mapOf("example.app" to app())
+        assertEquals("installed",Diff.changes(emptyMap(),current,true,emptySet()).single().kind)
+        assertEquals("removed",Diff.changes(current,emptyMap(),true,emptySet()).single().kind)
+        assertEquals("reinstalled",Diff.changes(emptyMap(),current,true,setOf("example.app")).single().kind)
+    }
+    @Test fun detectsUpdateAndState(){
+        val changes=Diff.changes(mapOf("example.app" to app()),mapOf("example.app" to app(2,10,false)),true,emptySet())
+        assertEquals(setOf("updated","enabled"),changes.map{it.kind}.toSet())
+    }
+    @Test fun changedInstallTimestampIsReinstall(){
+        assertEquals("reinstalled",Diff.changes(mapOf("example.app" to app()),mapOf("example.app" to app(2,20)),true,emptySet()).single().kind)
+    }
+    @Test fun unknownFieldNotFalseChange(){
+        val next=app().put("enabled",JSONObject.NULL)
+        assertTrue(Diff.changes(mapOf("example.app" to app()),mapOf("example.app" to next),true,emptySet()).isEmpty())
+    }
+    @Test fun csvEscapesAndNeutralizesFormula(){
+        assertEquals("\"a\"\"b,c\"",Csv.cell("a\"b,c"))
+        assertEquals("\"'=SUM(1,2)\"",Csv.cell("=SUM(1,2)"))
+        assertEquals("\"unknown\"",Csv.cell(JSONObject.NULL))
+    }
+    @Test fun zipRoundTrip(){
+        val input=mapOf("Summary.txt" to "hello".toByteArray(),"Current_Apps.csv" to byteArrayOf(1,2,3))
+        val output=Reports.unzip(Reports.zip(input))
+        assertEquals(input.keys,output.keys)
+        input.forEach{(k,v)->assertArrayEquals(v,output[k])}
+    }
+    @Test fun dropboxHash(){
+        val bytes="hello".toByteArray()
+        val inner=MessageDigest.getInstance("SHA-256").digest(bytes)
+        assertEquals(sha256(inner),DropboxHash.calculate(bytes))
+        assertEquals(sha256(byteArrayOf()),DropboxHash.calculate(byteArrayOf()))
+    }
+    @Test fun pathValidation(){
+        assertTrue(OAuth.validPath("/Reports/Phone"))
+        assertFalse(OAuth.validPath("https://www.dropbox.com/shared"))
+        assertFalse(OAuth.validPath("/Reports/../Phone"))
+        assertFalse(OAuth.validPath("/Reports/"))
+    }
+}
