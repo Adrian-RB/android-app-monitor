@@ -2,6 +2,7 @@ package com.androidappmonitor.app
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
@@ -82,7 +83,7 @@ fun inventory(c: Context): Map<String, JSONObject> {
         val permissions = JSONObject()
         p.requestedPermissions?.forEachIndexed { i, name ->
             val f = p.requestedPermissionsFlags?.getOrNull(i)
-            permissions.put(name, if (f == null) JSONObject.NULL else (f and PackageManager.REQUESTED_PERMISSION_GRANTED) != 0)
+            permissions.put(name, if (f == null) JSONObject.NULL else (f and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0)
         }
         val installer = try {
             if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(p.packageName).installingPackageName
