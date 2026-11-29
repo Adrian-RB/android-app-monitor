@@ -1,11 +1,20 @@
-name: Build APK (manual)
+name: Build APK
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'chat/v0.0.1')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -13,7 +22,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Require persistent signing configuration
+      - name: Compile, test, lint and build disposable debug APK
+        run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Check persistent signing configuration
+        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.MONITOR_KEYSTORE_B64 }}
           STORE_PASSWORD: ${{ secrets.MONITOR_STORE_PASSWORD }}
@@ -22,17 +34,24 @@ jobs:
           CERT_SHA256: ${{ vars.MONITOR_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          test -n "$KEYSTORE_B64" && test -n "$STORE_PASSWORD" && test -n "$KEY_ALIAS" && test -n "$KEY_PASSWORD" && test -n "$CERT_SHA256"
+          if [[ -z "$KEYSTORE_B64" || -z "$STORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" || -z "$CERT_SHA256" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Persistent signing not configured. Only disposable debug APK will be published; not for persistent monitoring or stable device identity." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
           umask 077
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/monitor.jks"
           echo "MONITOR_KEYSTORE=$RUNNER_TEMP/monitor.jks" >> "$GITHUB_ENV"
-      - name: Test, lint and build signed release APK
+      - name: Build signed release APK
+        if: steps.signing.outputs.ready == 'true'
         env:
           MONITOR_STORE_PASSWORD: ${{ secrets.MONITOR_STORE_PASSWORD }}
           MONITOR_KEY_ALIAS: ${{ secrets.MONITOR_KEY_ALIAS }}
           MONITOR_KEY_PASSWORD: ${{ secrets.MONITOR_KEY_PASSWORD }}
-        run: gradle :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+        run: gradle :app:lintRelease :app:assembleRelease
       - name: Verify signing certificate
+        if: steps.signing.outputs.ready == 'true'
         env:
           CERT_SHA256: ${{ vars.MONITOR_CERT_SHA256 }}
         run: |
@@ -42,6 +61,12 @@ jobs:
           actual=$("$tool" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
           test "$(echo "$actual" | tr '[:upper:]' '[:lower:]')" = "$(echo "$CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':')"
       - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.ready == 'false'
+        with:
+          name: android-app-monitor-v0.0.1-DISPOSABLE-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: steps.signing.outputs.ready == 'true'
         with:
           name: android-app-monitor-v0.0.1
           path: app/build/outputs/apk/release/app-release.apk
