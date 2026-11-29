@@ -1,1 +1,21 @@
-# android-app-monitor
+# Android App Monitor
+
+Initial development candidate, v0.0.1. Consent-based Android package inventory and Dropbox reporting. See [approved design](docs/design/V0.0.1_ANDROID_APP_MONITOR.md) and [implementation checkpoint](docs/implementation/V0.0.1_CHECKPOINT.md).
+
+## Setup (after review/build approval)
+1. Register a Dropbox scoped developer app. For an existing arbitrary Dropbox folder select Full Dropbox access and enable files.metadata.read, files.content.write and files.content.read (needed to verify existing reports during explicit recovery). A public shared link is not API credentials. Use a private folder for real inventory where possible.
+2. Install a consistently signed APK on the consenting device. Android 8.0 or newer.
+3. Open Settings, review consent, enter the developer app key (not secret) and the existing folder path in the authorized Dropbox account.
+4. Authorize in the external browser; Dropbox's no-redirect authorization-code flow displays a code. Paste it into the app, verify the destination and harmless write test. Enable monitoring.
+5. The app creates an Android_<hashed SSAID> subfolder; Latest and Archive report folders are created on sync. Hourly checks and nightly catch-up are best effort under Android background restrictions. Force-stop or uninstall can stop reporting.
+
+No developer key, shared link, token, inventory or signing secret belongs in the repository. Installable test builds require one persistent protected signing key. The manual workflow requires repository secrets MONITOR_KEYSTORE_B64, MONITOR_STORE_PASSWORD, MONITOR_KEY_ALIAS, MONITOR_KEY_PASSWORD and repository variable MONITOR_CERT_SHA256 (certificate SHA-256 hex). It refuses unsigned or differently signed builds. The workflow must be registered on the default branch before manual dispatch; alternatively an authorized local Codex build may use the same signing key and Gradle environment. Do not commit the keystore or secrets. No workflow has been dispatched.
+
+Local compile/test commands after authorization (JDK 17, Gradle 8.9 and Android SDK 35): gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug. Debug APKs are not the persistent deployment artifact.
+
+## Recovery and report inclusion
+Pause monitoring before recovery. After reinstall or clearing app data with the same signing key, connect to the original authorized folder and choose Verify existing Dropbox reports. This adopts only a complete committed Latest set with verified checksums. If Latest is missing or partial, select a timestamped ZIP from the device's Archive folder and enter its date/filename (for example 2026-11-28/2026-11-28_14-00-00-123_abcd1234.zip), then confirm Restore Latest from archive. The app downloads the selected archive, validates its manifest and all entries, and reconstructs a committed marker. Only missing, identical, or locally recognized report files (or a marker matching the selected archive) may be restored. If an unrecognized file blocks recovery, the owner must manually move it outside Latest after inspecting it; do not delete archives. Retry the same restore after a network interruption. Archive content outside current inclusion preferences is rejected; do not restore an older more-inclusive archive without deliberately changing preferences. Public edit sharing cannot authenticate a maliciously altered self-consistent archive; use a trusted private folder for real data.
+
+Use Rebuild invalid report for a missing, corrupt or policy-incompatible local head snapshot. It explicitly supersedes that exact snapshot with a new one using retained observations. Healthy queued snapshots remain; old remote archives are not deleted. A failed new snapshot will not block older healthy uploads. The 15-minute reconciliation task retries pending work, not an additional periodic inventory scan.
+
+Changing report inclusion pauses monitoring, waits for running work, supersedes frozen pending snapshots and queues a revised report; retained local history and remote archives are unchanged. An already in-flight request may finish before the change takes effect. Previously published files may remain readable until a new Latest set is committed; changing preferences is not retroactive deletion. While paused, the revision waits for resume. Nightly gap intervals in Sync_Status.json identify missing snapshot days observed when the local date advances; delayed offline publication of already queued snapshots is not a missing scan. No historical inventory is invented.
