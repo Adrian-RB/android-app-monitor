@@ -63,6 +63,25 @@ class CoreTest {
         val last=md.digest(data.copyOfRange(4*1024*1024,data.size))
         assertEquals(sha256(first+last),DropboxHash.calculate(java.io.ByteArrayInputStream(data)))
     }
+    @Test fun lastKnownSurvivesUnknownIntermediateScan(){
+        val a=app().put("permissions",JSONObject().put("p",true))
+        val unknown=app().put("permissions",JSONObject().put("p",JSONObject.NULL))
+        val next=app().put("permissions",JSONObject().put("p",false))
+        val comparison=Diff.lastKnown(a,unknown)
+        assertTrue(Diff.permissionChanged(comparison.optJSONObject("permissions"),next.optJSONObject("permissions")))
+        assertTrue(unknown.getJSONObject("permissions").isNull("p"))
+    }
+    @Test fun lastKnownDoesNotCarryAcrossReinstall(){
+        val prior=app(1,10).put("installer","known")
+        val next=app(1,20).put("installer",JSONObject.NULL)
+        assertTrue(Diff.lastKnown(prior,next).isNull("installer"))
+    }
+    @Test fun permissionRequestRemovalIsNotCarriedForward(){
+        val prior=app().put("permissions",JSONObject().put("p",true).put("q",true))
+        val next=app().put("permissions",JSONObject().put("p",JSONObject.NULL))
+        val result=Diff.lastKnown(prior,next).getJSONObject("permissions")
+        assertTrue(result.getBoolean("p"));assertFalse(result.has("q"))
+    }
     @Test fun pathValidation(){
         assertTrue(OAuth.validPath("/Reports/Phone"))
         assertFalse(OAuth.validPath("https://www.dropbox.com/shared"))

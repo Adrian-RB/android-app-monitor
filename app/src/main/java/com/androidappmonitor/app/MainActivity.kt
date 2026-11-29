@@ -27,6 +27,7 @@ import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.Instant
@@ -64,21 +65,26 @@ class MainActivity:ComponentActivity() {
         var confirm by remember { mutableStateOf("") }
         var selected by remember { mutableStateOf<JSONObject?>(null) }
         var exportBytes by remember { mutableStateOf<ByteArray?>(null) }
+        var exportFile by remember { mutableStateOf<java.io.File?>(null) }
         val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
             val bytes=exportBytes;exportBytes=null
-            if(uri!=null && bytes!=null) scope.launch {
-                message=withContext(Dispatchers.IO) { runCatching {
-                    contentResolver.openOutputStream(uri,"w")?.use { it.write(bytes) } ?: error("No output")
+            val file=exportFile;exportFile=null
+            if(uri!=null && (bytes!=null || file!=null))scope.launch{
+                message=withContext(Dispatchers.IO){runCatching{
+                    contentResolver.openOutputStream(uri,"w")?.use{out->
+                        if(file!=null)file.inputStream().use{it.copyTo(out)}else out.write(requireNotNull(bytes))
+                    }?:error("No output")
                     "Export saved"
-                }.getOrDefault("Export failed") }
-            }
+                }.getOrDefault("Export failed")}
+                file?.delete()
+            }else file?.delete()
         }
         suspend fun refresh() {
             view=withContext(Dispatchers.IO){db.view()}
             connected=withContext(Dispatchers.IO){Vault(this@MainActivity).connected()}
             authRequired=withContext(Dispatchers.IO){db.authRequired()}
-            scanning=withContext(Dispatchers.IO){db.work("scanning")}
-            uploading=withContext(Dispatchers.IO){db.work("uploading")}
+            scanning=Jobs.scanning
+            uploading=Jobs.uploading
             online=Jobs.networkAllowed(this@MainActivity)
             active=settings.active()
         }
@@ -103,6 +109,8 @@ class MainActivity:ComponentActivity() {
                     "Clear local history?"->"This removes local change history only. Uploaded archives are not erased. Pending uploads must be resolved first."
                     "Export inventory?"->"This file contains installed application names. Save it only to a trusted location."
                     "Export full reports?"->"This archive contains installed applications, change history and permission information. Save it only to a trusted location."
+                    "Verify existing reports?"->"Only a complete, checksum-verified previously committed report set will be adopted. This permits later replacement of the verified Latest files, never the old archives. If validation fails, restore the complete report set in Dropbox first."
+                    "Rebuild missing report?"->"A missing local archive will be superseded by a new snapshot of the retained inventory and history. The old exact snapshot cannot be recreated. Existing remote archives will not be removed."
                     else->"Monitoring will stop. You may enable it again at any time."
                 })
             },confirmButton={TextButton(onClick={
@@ -124,9 +132,23 @@ class MainActivity:ComponentActivity() {
                         exportBytes=bytes;export.launch("Current_Apps.csv")
                     }
                     "Export full reports?"->scope.launch {
-                        val bytes=withContext(Dispatchers.IO){val v=db.fullView();Reports.zip(Reports.generate(v.apps,v.events,java.util.UUID.randomUUID().toString(),"manual-export",v.scan,v.upload,v.pending))}
-                        exportBytes=bytes;export.launch("Reports_"+java.time.Instant.now().toString().replace(':','-')+".zip")
+                        busy=true
+                        val result=withContext(Dispatchers.IO){runCatching{
+                            val file=java.io.File.createTempFile("monitor-export-",".zip",cacheDir)
+                            try{db.exportReports(file);file}catch(e:Exception){file.delete();throw e}
+                        }}
+                        busy=false
+                        if(result.isSuccess){exportFile=result.getOrThrow();export.launch("Reports_"+java.time.Instant.now().toString().replace(':','-')+".zip")}
+                        else message="Report export failed"
                     }
+                    "Verify existing reports?"->{busy=true;scope.launch{
+                        val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{OAuth.adoptLatest(this@MainActivity)}}}
+                        busy=false;refresh();message=if(result.isSuccess)"Verified Latest adopted. Resume monitoring when ready." else "Verification failed. Restore a complete committed report set, check Dropbox access, and retry. No remote files were changed."
+                    }}
+                    "Rebuild missing report?"->{busy=true;scope.launch{
+                        val result=withContext(Dispatchers.IO){Jobs.uploads.withLock{runCatching{check(!settings.active());db.rebuildMissingHead()}}}
+                        busy=false;refresh();message=if(result.getOrDefault(false))"Missing snapshot superseded; history preserved. Resume monitoring." else "No missing head snapshot found or recovery failed."
+                    }}
                     else->pause()
                 }
             }){Text("Confirm")}},dismissButton={TextButton(onClick={confirm=""}){Text("Cancel")}})
@@ -282,8 +304,11 @@ class MainActivity:ComponentActivity() {
                         Toggle("Include system apps in reports",system){system=it;settings.includeSystem=it}
                         Toggle("Include permissions in reports",permissions){permissions=it;settings.includePermissions=it}
                         Text("Maintenance",style=MaterialTheme.typography.titleLarge)
+                        Text("For recovery, pause monitoring first. Existing archives are never deleted by recovery.")
+                        OutlinedButton(onClick={confirm="Verify existing reports?"},enabled=connected&&!active&&!busy&&!authRequired){Text("Verify existing Dropbox reports")}
+                        OutlinedButton(onClick={confirm="Rebuild missing report?"},enabled=!active&&!busy&&view.pending>0){Text("Rebuild missing report")}
                         OutlinedButton(onClick={confirm="Export inventory?"},enabled=view.baseline){Text("Export current inventory")}
-                        OutlinedButton(onClick={confirm="Export full reports?"},enabled=view.baseline){Text("Export full reports ZIP")}
+                        OutlinedButton(onClick={confirm="Export full reports?"},enabled=view.baseline&&!busy){Text("Export full reports ZIP")}
                         OutlinedButton(onClick={
                             exportBytes=JSONObject().put("build",BuildConfig.VERSION_NAME).put("consent",consent).put("enabled",active).put("connected",connected).put("pending_count",view.pending).put("last_scan",view.scan).put("last_upload",view.upload).put("error",view.error).toString(2).toByteArray()
                             export.launch("Monitor_Diagnostics.json")

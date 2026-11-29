@@ -76,6 +76,8 @@ class Vault(c: Context) {
     fun connected()=runCatching { read("auth") != null }.getOrDefault(false)
 }
 class DropboxFailure(val status:Int,val category:String):Exception("Dropbox "+status+" "+category)
+class ReportConflict(message:String):Exception(message)
+class MissingReport:Exception("Local report payload missing")
 
 object DropboxHash {
     fun calculate(data:ByteArray):String = ByteArrayInputStream(data).use { calculate(it) }
@@ -106,7 +108,7 @@ object OAuth {
             .appendQueryParameter("client_id",key).appendQueryParameter("response_type","code")
             .appendQueryParameter("code_challenge",challenge(verifier)).appendQueryParameter("code_challenge_method","S256")
             .appendQueryParameter("token_access_type","offline")
-            .appendQueryParameter("scope","files.metadata.read files.content.write")
+            .appendQueryParameter("scope","files.metadata.read files.content.write files.content.read")
             .build()
     }
     fun validPath(path:String):Boolean = path.startsWith("/") && path.length in 2..512 &&
@@ -133,7 +135,9 @@ object OAuth {
         auth.put("root_id",rootId)
         val device=path+"/"+deviceFolder(c)
         client.folder(device)
-        auth.put("device_id",client.metadata(device).getString("id"))
+        val deviceId=client.metadata(device).getString("id")
+        Store.get(c).pinDevice(deviceId)
+        auth.put("device_id",deviceId)
         require(client.metadata(path).getString("id")==rootId) {"Destination changed during setup"}
         // Verify write access using only a generic marker, no app inventory.
         val marker="Android App Monitor connection test\n".toByteArray()
@@ -142,6 +146,22 @@ object OAuth {
         vault.write("auth",auth)
         Store.get(c).setAuthRequired(false)
         vault.clear("pending")
+    }
+    fun adoptLatest(c:Context) {
+        val settings=SettingsStore(c)
+        check(settings.consent && !settings.active()){"Pause monitoring before recovery"}
+        val auth=Vault(c).read("auth")?:error("Connect Dropbox first")
+        val epoch=settings.epoch()
+        val client=DropboxHttp(refresh(auth)){check(settings.consent && !settings.active() && settings.epoch()==epoch && Jobs.networkAllowed(c))}
+        val root=auth.getString("path")+"/"+deviceFolder(c)
+        require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id"))
+        require(client.metadata(root).getString("id")==auth.getString("device_id"))
+        val store=Store.get(c)
+        store.pinDevice(auth.getString("device_id"))
+        val hashes=client.validateLatest(root)
+        require(client.metadata(root).getString("id")==auth.getString("device_id"))
+        check(settings.epoch()==epoch && !settings.active())
+        store.adopt(hashes)
     }
     fun disconnect(c:Context):Boolean {
         val vault=Vault(c);val old=runCatching { vault.read("auth") }.getOrNull()
@@ -198,17 +218,68 @@ class DropboxHttp(private val access:String,private val guard:()->Unit) {
         try { rpc("files/create_folder_v2",JSONObject().put("path",path).put("autorename",false)) }
         catch(e:DropboxFailure) { if(e.status!=409 || existing(path)?.optString(".tag")!="folder") throw e }
     }
+    // Read only the fixed report filenames in the authorized device folder.
+    private fun download(path:String,consume:(InputStream)->Unit):JSONObject {
+        guard()
+        val arg=JSONObject().put("path",path).toString().map{if(it.code>127)"\\u%04x".format(it.code)else it.toString()}.joinToString("")
+        val conn=URL("https://content.dropboxapi.com/2/files/download").openConnection() as HttpURLConnection
+        try{
+            conn.requestMethod="POST";conn.instanceFollowRedirects=false;conn.connectTimeout=20000;conn.readTimeout=30000
+            conn.setRequestProperty("Authorization","Bearer "+access)
+            conn.setRequestProperty("Dropbox-API-Arg",arg)
+            val code=conn.responseCode
+            if(code !in 200..299)throw DropboxFailure(code,"download")
+            val meta=JSONObject(conn.getHeaderField("Dropbox-API-Result")?:error("Missing Dropbox metadata"))
+            conn.inputStream.use{consume(it)}
+            guard()
+            return meta
+        }finally{conn.disconnect()}
+    }
+    fun validateLatest(root:String):Map<String,String>{
+        val names=listOf("Current_Apps.csv","New_Apps.csv","Removed_Apps.csv","Updated_Apps.csv","All_Changes.csv","Permissions.csv","Summary.txt")
+        val markerPath=root+"/Latest/Sync_Status.json"
+        var marker=byteArrayOf()
+        val markerMeta=download(markerPath){input->
+            val out=java.io.ByteArrayOutputStream()
+            val buffer=ByteArray(4096)
+            while(true){val n=input.read(buffer);if(n<0)break;check(out.size()+n<=65536){"Invalid status marker"};out.write(buffer,0,n)}
+            marker=out.toByteArray()
+        }
+        val status=JSONObject(String(marker,Charsets.UTF_8))
+        require(status.optInt("schema")==1 && status.optString("state")=="committed")
+        require(runCatching{java.util.UUID.fromString(status.getString("generation_id"))}.isSuccess)
+        val archive=status.getString("archive_path")
+        require(archive.matches(Regex("Archive/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9A-Za-z_.-]+\\.zip")))
+        require(metadata(root+"/"+archive).optString(".tag")=="file")
+        val checks=status.getJSONObject("sha256")
+        require(checks.keys().asSequence().toSet()==names.toSet())
+        val hashes=linkedMapOf<String,String>()
+        for(name in names){
+            val digest=MessageDigest.getInstance("SHA-256")
+            val meta=download(root+"/Latest/"+name){input->
+                val buffer=ByteArray(65536)
+                while(true){val n=input.read(buffer);if(n<0)break;digest.update(buffer,0,n)}
+            }
+            val actual=digest.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
+            require(actual==checks.getString(name)){"Latest report checksum mismatch; restore the committed set first"}
+            hashes[name]=meta.getString("content_hash")
+        }
+        hashes["Sync_Status.json"]=DropboxHash.calculate(marker)
+        require(markerMeta.getString("content_hash")==hashes["Sync_Status.json"])
+        for((name,hash) in hashes)require(metadata(root+"/Latest/"+name).optString("content_hash")==hash){"Latest changed during validation"}
+        return hashes
+    }
     fun upload(path:String,data:ByteArray,immutable:Boolean,expected:String?=null):String = uploadStream(path,data.size.toLong(),{ByteArrayInputStream(data)},DropboxHash.calculate(data),immutable,expected)
     fun upload(path:String,file:File,immutable:Boolean,expected:String?=null):String = uploadStream(path,file.length(),{file.inputStream()},DropboxHash.calculate(file),immutable,expected)
     private fun uploadStream(path:String,size:Long,open:()->InputStream,hash:String,immutable:Boolean,expected:String?):String {
         guard()
         val previous=existing(path)
         if(previous!=null) {
-            require(previous.optString(".tag")=="file") {"File path conflict"}
+            if(previous.optString(".tag")!="file")throw ReportConflict("File path conflict")
             if(previous.optString("content_hash")==hash) return hash
-            require(!immutable && expected!=null && previous.optString("content_hash")==expected) {"Remote report conflict; existing content differs"}
+            if(immutable || expected==null || previous.optString("content_hash")!=expected)throw ReportConflict("Remote report conflict; existing content differs")
         }
-        require(previous!=null || expected==null) {"Previously published report is missing"}
+        if(previous==null && expected!=null)throw ReportConflict("Previously published report is missing")
         val mode:Any=if(previous==null) "add" else JSONObject().put(".tag","update").put("update",previous.getString("rev"))
         val arg=JSONObject().put("path",path).put("mode",mode).put("autorename",false).put("strict_conflict",true)
         // Dropbox requires ASCII in HTTP header; encode non-ASCII code units.

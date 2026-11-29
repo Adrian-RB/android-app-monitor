@@ -18,18 +18,23 @@ object Jobs {
     private const val HOURLY="monitor-hourly"
     private const val SCAN="monitor-scan"
     private const val UPLOAD="monitor-upload"
+    private const val RECONCILE="monitor-reconcile"
+    @Volatile var scanning=false
+    @Volatile var uploading=false
     internal val scans=Mutex()
     internal val uploads=Mutex()
     fun start(c:Context){
         if(!SettingsStore(c).active()) return
         WorkManager.getInstance(c).enqueueUniquePeriodicWork(HOURLY,ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<ScanWorker>(1,TimeUnit.HOURS).build())
+        WorkManager.getInstance(c).enqueueUniquePeriodicWork(RECONCILE,ExistingPeriodicWorkPolicy.KEEP,PeriodicWorkRequestBuilder<ReconcileWorker>(15,TimeUnit.MINUTES).build())
         sync(c)
     }
     fun scan(c:Context,force:Boolean=false) {
         if(!SettingsStore(c).active()) return
-        val r=OneTimeWorkRequestBuilder<ScanWorker>().setInputData(workDataOf("force" to force)).build()
-        WorkManager.getInstance(c).enqueueUniqueWork(SCAN,ExistingWorkPolicy.APPEND_OR_REPLACE,r)
+        if(force)Store.get(c).requestForce()
+        val r=OneTimeWorkRequestBuilder<ScanWorker>().build()
+        WorkManager.getInstance(c).enqueueUniqueWork(SCAN,ExistingWorkPolicy.KEEP,r)
     }
     fun sync(c:Context) {
         val s=SettingsStore(c)
@@ -44,11 +49,27 @@ object Jobs {
         val caps=cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && (!SettingsStore(c).wifi || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
     }
-    fun networkChanged(c:Context){WorkManager.getInstance(c).cancelUniqueWork(UPLOAD);sync(c)}
+    fun networkChanged(c:Context){
+        val s=SettingsStore(c)
+        if(!s.active() || Store.get(c).pendingCount()==0 || Store.get(c).authRequired())return
+        val r=OneTimeWorkRequestBuilder<UploadWorker>().setConstraints(Constraints.Builder().setRequiredNetworkType(if(s.wifi)NetworkType.UNMETERED else NetworkType.CONNECTED).build()).build()
+        WorkManager.getInstance(c).enqueueUniqueWork(UPLOAD,ExistingWorkPolicy.REPLACE,r)
+    }
     fun pause(c:Context){
         SettingsStore(c).enabled=false
         val w=WorkManager.getInstance(c)
-        listOf(HOURLY,SCAN,UPLOAD).forEach { w.cancelUniqueWork(it) }
+        listOf(HOURLY,SCAN,UPLOAD,RECONCILE).forEach { w.cancelUniqueWork(it) }
+    }
+}
+
+class ReconcileWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
+    override suspend fun doWork():Result=withContext(Dispatchers.IO){
+        val c=applicationContext
+        if(SettingsStore(c).active()){
+            if(Store.get(c).forceToken().isNotEmpty())Jobs.scan(c)
+            Jobs.sync(c)
+        }
+        Result.success()
     }
 }
 
@@ -59,15 +80,16 @@ class ScanWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
             if(!s.active() || !Vault(applicationContext).connected() || isStopped) return@withLock Result.success()
             val db=Store.get(applicationContext)
             val epoch=s.epoch()
-            db.setWork("scanning",true)
+            Jobs.scanning=true
             try {
+                val token=db.forceToken()
                 val fresh=inventory(applicationContext)
-                val pending=db.scan(fresh,inputData.getBoolean("force",false),nightDate(),s.includeSystem,s.includePermissions) { s.active() && !isStopped && s.epoch()==epoch && Vault(applicationContext).connected() }
+                val pending=db.scan(fresh,false,nightDate(),s.includeSystem,s.includePermissions,token) { s.active() && !isStopped && s.epoch()==epoch && Vault(applicationContext).connected() }
                 if(pending) Jobs.sync(applicationContext)
                 Result.success()
             } catch(e:kotlinx.coroutines.CancellationException){throw e}
             catch(_:Exception){ db.error("Inventory or report preparation failed",true);Result.retry() }
-            finally {db.setWork("scanning",false)}
+            finally {Jobs.scanning=false}
         }
     }
 }
@@ -79,12 +101,13 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
             if(!s.active() || isStopped || db.authRequired()) return@withLock Result.success()
             if(!Jobs.networkAllowed(c)) return@withLock Result.retry()
             val epoch=s.epoch()
-            db.setWork("uploading",true)
+            Jobs.uploading=true
             try {
                 val auth=Vault(c).read("auth") ?: return@withLock Result.success()
                 val expected=OAuth.destinationBinding(auth.getString("account"),auth.getString("path"),auth.getString("root_id"))
                 fun guard(){check(s.active() && !isStopped && s.epoch()==epoch && s.binding==expected && Vault(c).connected() && Jobs.networkAllowed(c)){"Monitoring paused or disconnected"}}
                 guard()
+                db.materialize(s.includeSystem,s.includePermissions,{s.active() && !isStopped && s.epoch()==epoch})
                 if(db.next()==null) return@withLock Result.success()
                 val client=DropboxHttp(OAuth.refresh(auth),::guard)
                 val root=auth.getString("path")+"/"+deviceFolder(c)
@@ -95,7 +118,7 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
                     guard()
                     val p=db.next() ?: break
                     client.folder(root+"/Archive/"+p.archive.substringBefore('/'))
-                    require(p.file.isFile) {"Local report payload missing"}
+                    if(!p.file.isFile)throw MissingReport()
                     require(client.metadata(auth.getString("path")).getString("id")==auth.getString("root_id"))
                     require(client.metadata(root).getString("id")==auth.getString("device_id"))
                     client.upload(root+"/Archive/"+p.archive,p.file,true)
@@ -112,7 +135,7 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
                             } finally { tmp.delete() }
                         }
                         val stamp=db.publication(p)
-                        status.put("state","committed").put("archive_path","Archive/"+p.archive).put("publication_started_at",stamp).put("last_successful_upload",stamp)
+                        status.put("state","committed").put("archive_path","Archive/"+p.archive).put("publication_started_at",stamp).put("publication_marker_at",stamp)
                         val marker=status.toString(2).toByteArray()
                         val markerHash=client.upload(root+"/Latest/Sync_Status.json",marker,false,db.expected("Sync_Status.json"))
                         db.rememberRemote("Sync_Status.json",markerHash)
@@ -125,12 +148,14 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
                 }
                 Result.success()
             } catch(e:kotlinx.coroutines.CancellationException){throw e}
+            catch(e:MissingReport){db.error("Local report payload missing. Pause and use Rebuild missing report in Settings.");Result.failure()}
+            catch(e:ReportConflict){db.error("Dropbox report conflict. Pause and verify existing reports in Settings; restore a complete set if validation fails.");Result.failure()}
             catch(e:DropboxFailure){
                 db.error(if(e.status==401 || e.status==400) "Dropbox authorization or configuration requires attention" else "Dropbox upload failed ("+e.status+")")
                 if(e.status==401 || e.status==400 || e.status==403) {db.setAuthRequired(true);Result.failure()} else Result.retry()
             } catch(_:Exception){
                 if(!s.active() || isStopped) Result.success() else {db.error("Upload pending; check network, destination conflict or storage limits");Result.retry()}
-            } finally {db.setWork("uploading",false)}
+            } finally {Jobs.uploading=false}
         }
     }
 }

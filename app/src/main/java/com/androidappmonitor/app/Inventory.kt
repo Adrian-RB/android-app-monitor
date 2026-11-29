@@ -37,6 +37,18 @@ object Diff {
         if(ak!=bk)return true
         return ak.any { !a.isNull(it) && !b.isNull(it) && a.opt(it)!=b.opt(it) }
     }
+    fun lastKnown(previous:JSONObject?,observed:JSONObject):JSONObject {
+        val out=JSONObject(observed.toString())
+        if(previous==null || previous.optLong("first_install_ms")!=observed.optLong("first_install_ms"))return out
+        for(key in fields.values.flatten().filter{it!="permissions"}){
+            if(out.isNull(key) && !previous.isNull(key))out.put(key,previous.get(key))
+        }
+        val p=out.optJSONObject("permissions")
+        val prior=previous.optJSONObject("permissions")
+        if(p==null && prior!=null)out.put("permissions",JSONObject(prior.toString()))
+        else if(p!=null && prior!=null)for(k in p.keys().asSequence().toList())if(p.isNull(k)&&!prior.isNull(k))p.put(k,prior.get(k))
+        return out
+    }
     fun changes(old: Map<String, JSONObject>, fresh: Map<String, JSONObject>, baseline: Boolean, removed: Set<String>): List<Change> {
         if (!baseline) return emptyList()
         val result = mutableListOf<Change>()
