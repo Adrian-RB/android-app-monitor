@@ -234,6 +234,7 @@ class MainActivity:ComponentActivity() {
                             }){Text("Open app battery settings")}
                         }
                         Text("Last successful upload: "+localTime(view.upload))
+                        if(active) Text("Next routine upload target: "+if(view.pending>0) "Pending reports first" else localTime(Reliability.next(view.reportScan,Reliability.HEARTBEAT_SECONDS))+" (approximate; changes upload sooner)")
                         Text("Pending uploads: "+view.pending)
                         if(view.error.isNotBlank()) Text(view.error,color=MaterialTheme.colorScheme.error)
                         Button(onClick={scan()},enabled=active&&connected&&!busy,modifier=Modifier.fillMaxWidth()){Text("Scan and Sync Now")}

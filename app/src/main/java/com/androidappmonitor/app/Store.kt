@@ -20,7 +20,7 @@ import java.util.zip.ZipEntry
 
 data class Pending(val seq: Long, val id: String, val archive: String, val file: File, val publication: String, val digest:String)
 data class ViewState(val apps: List<JSONObject>, val events: List<JSONObject>, val pending: Int,
-    val scan: String, val upload: String, val error: String, val baseline: Boolean)
+    val scan: String, val upload: String, val error: String, val baseline: Boolean, val reportScan: String = "")
 object Csv {
     fun cell(value: Any?): String {
         var s = if (value == null || value == JSONObject.NULL) "unknown" else value.toString()
@@ -56,7 +56,7 @@ object Reports {
         result["Sync_Status.json"] = JSONObject().put("schema",1).put("build",BuildConfig.VERSION_NAME)
             .put("generation_id",id).put("history_epoch",epoch).put("last_successful_scan",scanned)
             .put("previous_successful_upload",previousUpload).put("monitoring","enabled_at_scan")
-            .put("pending_generations_at_scan",count).put("schedule","hourly; nightly phone-local midnight")
+            .put("pending_generations_at_scan",count).put("schedule","hourly; health report every 6h when queue is empty; nightly phone-local midnight")
             .put("state","snapshot").put("sha256",checksums).toString(2).toByteArray()
         return result
     }
@@ -200,7 +200,7 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
                         .put("history_epoch",meta(db,"epoch")).put("last_successful_scan",at)
                         .put("previous_successful_upload",meta(db,"upload")).put("last_error_at_scan",meta(db,"error"))
                         .put("monitoring","enabled_at_scan").put("pending_generations_at_scan",count(db)+1)
-                        .put("schedule","hourly; nightly phone-local midnight").put("state","snapshot").put("sha256",checksums)
+                        .put("schedule","hourly; health report every 6h when queue is empty; nightly phone-local midnight").put("state","snapshot").put("sha256",checksums)
                         .put("include_system",includeSystem).put("include_permissions",includePermissions)
                         .put("nightly_gaps",nightlyGaps(db)).put("night_requested",meta(db,"night_requested"))
                         .put("health",health(db,at))
@@ -302,7 +302,7 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
     @Synchronized fun view(): ViewState = readView(true)
     private fun readView(limited:Boolean):ViewState {
         val db=readableDatabase
-        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,if(limited)"SELECT data FROM (SELECT seq,data FROM events ORDER BY seq DESC LIMIT 500) ORDER BY seq" else "SELECT data FROM events ORDER BY seq"),count(db)+if(meta(db,"generation_requested")=="yes")1 else 0,meta(db,"scan"),meta(db,"upload"),listOf(meta(db,"scan_error"),meta(db,"generation_error"),meta(db,"error")).filter{it.isNotBlank()}.joinToString(" • "),meta(db,"baseline")=="yes")
+        return ViewState(rows(db,"SELECT data FROM apps ORDER BY pkg"),rows(db,if(limited)"SELECT data FROM (SELECT seq,data FROM events ORDER BY seq DESC LIMIT 500) ORDER BY seq" else "SELECT data FROM events ORDER BY seq"),count(db)+if(meta(db,"generation_requested")=="yes")1 else 0,meta(db,"scan"),meta(db,"upload"),listOf(meta(db,"scan_error"),meta(db,"generation_error"),meta(db,"error")).filter{it.isNotBlank()}.joinToString(" • "),meta(db,"baseline")=="yes",meta(db,"last_report_scan"))
     }
     @Synchronized fun scan(fresh: Map<String,JSONObject>, force: Boolean, nightly: String, includeSystem: Boolean, includePermissions: Boolean, forceToken:String, allowed: ()->Boolean): Boolean {
         val db=writableDatabase

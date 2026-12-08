@@ -84,4 +84,28 @@ class StoreRecoveryTest {
             assertEquals(0,db.pendingCount())
         }
     }
+    @Test fun unchangedScansAndHeartbeatRespectPendingQueue(){
+        isolated{db,_,_->
+            scan(db,listOf("a"),"2026-12-08")
+            val original=requireNotNull(db.next())
+            db.writableDatabase.execSQL("UPDATE meta SET v=? WHERE k='last_report_scan'",arrayOf("2026-01-01T00:00:00Z"))
+            scan(db,listOf("a"),"2026-12-08")
+            assertEquals(1,db.pendingCount()) // do not queue a heartbeat behind an existing report
+            db.complete(original)
+            db.recordScanAttempt()
+            db.recordReconcile()
+            scan(db,listOf("a"),"2026-12-08")
+            val heartbeat=requireNotNull(db.next())
+            val status=ReportIntegrity.validate(heartbeat.file,heartbeat.id,heartbeat.digest).status
+            val health=status.getJSONObject("health")
+            assertTrue(health.getInt("scan_successes_24h")>=3)
+            assertTrue(health.getString("last_scan_attempt").isNotBlank())
+            assertTrue(health.getString("last_reconcile").isNotBlank())
+            assertEquals(0,db.view().events.size)
+            db.complete(heartbeat)
+            scan(db,listOf("a"),"2026-12-08")
+            assertEquals(0,db.pendingCount())
+        }
+    }
+
 }
