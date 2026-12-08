@@ -28,12 +28,14 @@ object Jobs {
         WorkManager.getInstance(c).enqueueUniquePeriodicWork(HOURLY,ExistingPeriodicWorkPolicy.KEEP,
             PeriodicWorkRequestBuilder<ScanWorker>(1,TimeUnit.HOURS).build())
         WorkManager.getInstance(c).enqueueUniquePeriodicWork(RECONCILE,ExistingPeriodicWorkPolicy.KEEP,PeriodicWorkRequestBuilder<ReconcileWorker>(15,TimeUnit.MINUTES).build())
+        if(Store.get(c).scanOverdue()) scan(c,catchUp=true)
         sync(c)
     }
-    fun scan(c:Context,force:Boolean=false) {
+    fun scan(c:Context,force:Boolean=false,catchUp:Boolean=false) {
         if(!SettingsStore(c).active()) return
         if(force)Store.get(c).requestForce()
-        val r=OneTimeWorkRequestBuilder<ScanWorker>().build()
+        val r=OneTimeWorkRequestBuilder<ScanWorker>()
+            .setInputData(workDataOf("catch_up" to catchUp)).build()
         WorkManager.getInstance(c).enqueueUniqueWork(SCAN,ExistingWorkPolicy.KEEP,r)
     }
     fun sync(c:Context) {
@@ -66,7 +68,10 @@ class ReconcileWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
     override suspend fun doWork():Result=withContext(Dispatchers.IO){
         val c=applicationContext
         if(SettingsStore(c).active()){
-            if(Store.get(c).forceToken().isNotEmpty())Jobs.scan(c)
+            val db=Store.get(c)
+            db.recordReconcile()
+            if(db.forceToken().isNotEmpty()) Jobs.scan(c)
+            else if(Vault(c).connected() && db.scanOverdue()) Jobs.scan(c,catchUp=true)
             Jobs.sync(c)
         }
         Result.success()
@@ -79,9 +84,12 @@ class ScanWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
             val s=SettingsStore(applicationContext)
             if(!s.active() || !Vault(applicationContext).connected() || isStopped) return@withLock Result.success()
             val db=Store.get(applicationContext)
+            if(inputData.getBoolean("catch_up",false) && db.forceToken().isEmpty() && !db.scanOverdue())
+                return@withLock Result.success()
             val epoch=s.epoch()
             Jobs.scanning=true
             try {
+                db.recordScanAttempt()
                 val token=db.forceToken()
                 val fresh=inventory(applicationContext)
                 val pending=db.scan(fresh,false,nightDate(),s.includeSystem,s.includePermissions,token) { s.active() && !isStopped && s.epoch()==epoch && Vault(applicationContext).connected() }
@@ -103,6 +111,7 @@ class UploadWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p) {
             val epoch=s.epoch()
             Jobs.uploading=true
             try {
+                db.recordUploadAttempt()
                 val auth=Vault(c).read("auth") ?: return@withLock Result.success()
                 val expected=OAuth.destinationBinding(auth.getString("account"),auth.getString("path"),auth.getString("root_id"))
                 fun guard(){check(s.active() && !isStopped && s.epoch()==epoch && s.binding==expected && Vault(c).connected() && Jobs.networkAllowed(c)){"Monitoring paused or disconnected"}}

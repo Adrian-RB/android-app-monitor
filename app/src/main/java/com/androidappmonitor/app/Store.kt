@@ -75,6 +75,7 @@ object Reports {
 }
 
 class Store internal constructor(c: Context, dbName:String="monitor.db", private val beforeGenerate:()->Unit={}): SQLiteOpenHelper(c.applicationContext,dbName,null,4) {
+    private val appContext=c.applicationContext
     private val spool = File(c.noBackupFilesDir,if(dbName=="monitor.db")"report-spool" else "report-spool-"+dbName).apply { mkdirs() }
     private val legacyPrefs=c.getSharedPreferences("settings",Context.MODE_PRIVATE)
     private fun payload(id:String)=File(spool,id+".zip")
@@ -202,6 +203,7 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
                         .put("schedule","hourly; nightly phone-local midnight").put("state","snapshot").put("sha256",checksums)
                         .put("include_system",includeSystem).put("include_permissions",includePermissions)
                         .put("nightly_gaps",nightlyGaps(db)).put("night_requested",meta(db,"night_requested"))
+                        .put("health",health(db,at))
                         .toString(2).toByteArray(Charsets.UTF_8))
                 }
                 zip.finish();zip.flush();raw.fd.sync()
@@ -243,6 +245,42 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
         }finally{db.endTransaction()}
         cleanOrphans(db)
     }
+    @Synchronized fun recordScanAttempt(){put(writableDatabase,"scan_attempt",nowIso())}
+    @Synchronized fun recordReconcile(){put(writableDatabase,"reconcile_attempt",nowIso())}
+    @Synchronized fun recordUploadAttempt(){put(writableDatabase,"upload_attempt",nowIso())}
+    @Synchronized fun scanOverdue():Boolean =
+        Reliability.due(meta(readableDatabase,"scan"),Instant.now(),Reliability.OVERDUE_SECONDS)
+
+    private fun health(db:SQLiteDatabase,at:String):JSONObject {
+        val captured=Instant.now()
+        val cutoff=captured.minusSeconds(86400).toString()
+        var successes=0
+        var failures=0
+        val successTimes=mutableListOf<Instant>()
+        db.rawQuery("SELECT observed,result FROM scan_runs WHERE julianday(observed)>=julianday(?) AND julianday(observed)<=julianday(?) ORDER BY seq",arrayOf(cutoff,captured.toString())).use { cur ->
+            while(cur.moveToNext()){
+                val result=cur.getString(1)
+                if(result=="success"){
+                    successes++
+                    runCatching{Instant.parse(cur.getString(0))}.getOrNull()?.let{successTimes.add(it)}
+                } else if(result=="Inventory or report preparation failed") failures++
+            }
+        }
+        val recent=JSONArray()
+        db.rawQuery("SELECT observed,result FROM scan_runs ORDER BY seq DESC LIMIT 48",null).use { cur ->
+            while(cur.moveToNext())recent.put(JSONObject().put("observed_at",cur.getString(0)).put("result",cur.getString(1)))
+        }
+        return JSONObject().put("captured_at",captured.toString())
+            .put("last_scan_attempt",meta(db,"scan_attempt")).put("last_reconcile",meta(db,"reconcile_attempt"))
+            .put("last_upload_attempt",meta(db,"upload_attempt")).put("scan_successes_24h",successes)
+            .put("scan_failures_24h",failures).put("recent_scan_outcomes",recent)
+            .put("largest_observed_scan_gap_seconds_24h",Reliability.largestGapSeconds(successTimes) ?: JSONObject.NULL)
+            .put("next_scan_target",Reliability.next(at,Reliability.SCAN_SECONDS))
+            .put("next_heartbeat_target",Reliability.next(at,Reliability.HEARTBEAT_SECONDS))
+            .put("battery_optimization_exempt",BackgroundHealth.batteryExempt(appContext) ?: JSONObject.NULL)
+            .put("background_restricted",BackgroundHealth.restricted(appContext) ?: JSONObject.NULL)
+    }
+
     @Synchronized fun pendingCount():Int {val db=readableDatabase;return count(db)+if(meta(db,"generation_requested")=="yes")1 else 0}
     @Synchronized fun requestForce(){put(writableDatabase,"force_token",UUID.randomUUID().toString())}
     @Synchronized fun forceToken():String=meta(readableDatabase,"force_token")
@@ -307,7 +345,8 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
             }
             put(db,"baseline","yes");put(db,"scan",at);put(db,"scan_error","")
             db.insertOrThrow("scan_runs",null,ContentValues().apply { put("observed",at);put("result","success") })
-            val dirty = !hadBaseline || changes.isNotEmpty() || nightDue || force || forceToken.isNotEmpty()
+            val heartbeat=Reliability.heartbeatDue(meta(db,"last_report_scan"),Instant.parse(at),pendingCount())
+            val dirty = !hadBaseline || changes.isNotEmpty() || nightDue || force || forceToken.isNotEmpty() || heartbeat
             if(dirty) put(db,"generation_requested","yes")
             if(nightDue && (previousPending.isBlank() || nightly>=previousPending)) put(db,"night_requested",nightly)
             if(forceToken.isNotEmpty() && meta(db,"force_token")==forceToken)put(db,"force_token","")
@@ -335,6 +374,7 @@ class Store internal constructor(c: Context, dbName:String="monitor.db", private
             db.insertOrThrow("queue",null,ContentValues().apply{put("id",id);put("path",path);put("publication","");put("digest",digest)})
             val night=meta(db,"night_requested")
             if(night.isNotBlank())db.insertWithOnConflict("nights",null,ContentValues().apply{put("day",night)},SQLiteDatabase.CONFLICT_IGNORE)
+            put(db,"last_report_scan",at)
             put(db,"night_requested","");put(db,"generation_requested","");put(db,"generation_error","")
             db.setTransactionSuccessful()
         }finally{db.endTransaction()}

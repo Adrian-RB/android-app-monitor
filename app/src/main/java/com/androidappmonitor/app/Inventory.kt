@@ -61,8 +61,15 @@ object Diff {
                 result += Change("reinstalled",pkg,prev,next); continue
             }
             for ((kind,keys) in fields) {
-                if (keys.any { key -> if(key=="permissions") permissionChanged(prev.optJSONObject(key),next.optJSONObject(key)) else !prev.isNull(key) && !next.isNull(key) && prev.opt(key).toString() != next.opt(key).toString() })
-                    result += Change(kind,pkg,prev,next)
+                fun differs(key:String)=!prev.isNull(key) && !next.isNull(key) && prev.opt(key).toString()!=next.opt(key).toString()
+                val versionChanged=differs("version_name") || differs("version_code")
+                val changed=when(kind){
+                    "updated" -> versionChanged
+                    "metadata" -> keys.any(::differs) || (!versionChanged && differs("last_update_ms"))
+                    "permissions" -> permissionChanged(prev.optJSONObject("permissions"),next.optJSONObject("permissions"))
+                    else -> keys.any(::differs)
+                }
+                if(changed) result += Change(kind,pkg,prev,next)
             }
         }
         for (pkg in (old.keys - fresh.keys).sorted()) result += Change("removed",pkg,old[pkg],null)

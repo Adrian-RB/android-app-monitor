@@ -213,7 +213,7 @@ class MainActivity:ComponentActivity() {
                         val status=when{!consent->"Setup required";!connected->"Dropbox not connected";authRequired->"Dropbox authorization required";!active->"Monitoring paused";scanning->"Scanning";uploading->"Synchronizing";!online && view.pending>0->"Offline / network restricted";view.error.isNotBlank()->"Attention required";view.pending>0->"Upload pending";stale->"Waiting for scan / delayed";else->"Monitoring active"}
                         Card(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp)){
                             Text(status,style=MaterialTheme.typography.titleLarge)
-                            Text("Hourly checks • Upload on changes • Nightly full report")
+                            Text("Hourly checks • Upload on changes • Health report every 6h • Nightly full report")
                         }}
                         if(!consent || !connected || authRequired) Button(onClick={page="Settings"},modifier=Modifier.fillMaxWidth()){Text("Set up monitoring")}
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -226,6 +226,13 @@ class MainActivity:ComponentActivity() {
                         }
                         Text("Dropbox: "+if(connected) "Connected" else "Not connected")
                         Text("Last successful scan: "+localTime(view.scan))
+                        if(active) Text("Next target scan: "+localTime(Reliability.next(view.scan,Reliability.SCAN_SECONDS))+" (approximate)")
+                        if(active && (BackgroundHealth.restricted(this@MainActivity)==true || BackgroundHealth.batteryExempt(this@MainActivity)==false)){
+                            Text("Android battery restrictions may delay checks.",color=MaterialTheme.colorScheme.error)
+                            TextButton(onClick={
+                                runCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+packageName))) }
+                            }){Text("Open app battery settings")}
+                        }
                         Text("Last successful upload: "+localTime(view.upload))
                         Text("Pending uploads: "+view.pending)
                         if(view.error.isNotBlank()) Text(view.error,color=MaterialTheme.colorScheme.error)
